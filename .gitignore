@@ -1,0 +1,8 @@
+# Never commit App Store Connect keys or account data
+*.p8
+*.env
+.env
+.config/
+
+# macOS
+.DS_Store

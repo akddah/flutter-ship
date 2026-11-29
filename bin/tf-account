@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# tf-account — manage App Store Connect / TestFlight upload accounts for the build Mac.
+# Each account is a file: ~/.config/testflight/accounts/<name>.env holding
+#   ASC_KEY_ID, ASC_ISSUER_ID, TEAM_ID, ASC_KEY_P8_BASE64
+# in the exact format the build/upload script expects.
+set -euo pipefail
+
+ACCT_DIR="${TESTFLIGHT_ACCOUNTS_DIR:-$HOME/.config/testflight/accounts}"
+
+die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
+info() { printf '%s\n' "$*" >&2; }
+
+usage() {
+  cat >&2 <<USAGE
+tf-account — manage App Store Connect upload accounts (~/.config/testflight/accounts)
+
+Usage:
+  tf-account add <name> --issuer <ISSUER_ID> --team <TEAM_ID> \\
+                        --p8 <path/AuthKey_XXXX.p8> [--key-id <KEY_ID>]
+  tf-account add <name> --issuer <ID> --team <ID> --key-id <ID> --p8-base64 <B64>
+  tf-account rm <name>              Delete the account (no error if missing: --strict to require it)
+  tf-account list                   List accounts
+  tf-account show <name>            Show an account (secret values masked; --raw to reveal)
+
+Notes:
+  * add OVERWRITES an existing account of the same <name> (override is the default).
+  * --key-id is optional when --p8 is AuthKey_<KEYID>.p8 (parsed from the filename).
+  * <name> must match [A-Za-z0-9_-] and be <= 50 chars (matches the server/app rule).
+USAGE
+  exit "${1:-2}"
+}
+
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9_-]{1,50}$ ]]; }
+acct_file()  { printf '%s/%s.env' "$ACCT_DIR" "$1"; }
+
+cmd_add() {
+  local name="${1:-}"; shift || true
+  [[ -n "$name" ]] || usage
+  valid_name "$name" || die "invalid name '$name' (allowed: A-Za-z0-9_-, max 50)"
+
+  local key_id="" issuer="" team="" p8="" p8_b64=""
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --key-id)    key_id="${2:-}"; shift 2 ;;
+      --issuer)    issuer="${2:-}"; shift 2 ;;
+      --team)      team="${2:-}";   shift 2 ;;
+      --p8)        p8="${2:-}";     shift 2 ;;
+      --p8-base64) p8_b64="${2:-}"; shift 2 ;;
+      *) die "unknown option: $1" ;;
+    esac
+  done
+
+  # Derive KEY_ID from AuthKey_<KEYID>.p8 if not given explicitly.
+  if [[ -z "$key_id" && -n "$p8" ]]; then
+    local base; base="$(basename "$p8")"
+    [[ "$base" =~ ^AuthKey_([A-Za-z0-9]+)\.p8$ ]] && key_id="${BASH_REMATCH[1]}"
+  fi
+
+  # Build the base64 of the .p8 (single line) if a path was given.
+  if [[ -z "$p8_b64" ]]; then
+    [[ -n "$p8" ]] || die "provide --p8 <AuthKey.p8> or --p8-base64 <value>"
+    [[ -f "$p8" ]] || die "p8 file not found: $p8"
+    p8_b64="$(base64 < "$p8" | tr -d '\n')"
+  fi
+
+  [[ -n "$key_id" ]] || die "missing --key-id (and could not parse it from the .p8 filename)"
+  [[ -n "$issuer" ]] || die "missing --issuer"
+  [[ -n "$team"   ]] || die "missing --team"
+
+  mkdir -p "$ACCT_DIR"; chmod 700 "$ACCT_DIR" 2>/dev/null || true
+  local file; file="$(acct_file "$name")"
+  local existed="no"; [[ -f "$file" ]] && existed="yes"
+
+  umask 177  # new file -> 0600
+  local tmp; tmp="$(mktemp "${file}.XXXX")"
+  {
+    printf 'ASC_KEY_ID=%s\n'        "$key_id"
+    printf 'ASC_ISSUER_ID=%s\n'     "$issuer"
+    printf 'TEAM_ID=%s\n'           "$team"
+    printf 'ASC_KEY_P8_BASE64=%s\n' "$p8_b64"
+  } > "$tmp"
+  mv -f "$tmp" "$file"           # atomic override
+  chmod 600 "$file"
+
+  if [[ "$existed" == "yes" ]]; then
+    info "overwrote account '$name' -> $file"
+  else
+    info "created account '$name' -> $file"
+  fi
+}
+
+cmd_rm() {
+  local strict="no"
+  [[ "${1:-}" == "--strict" ]] && { strict="yes"; shift; }
+  local name="${1:-}"; [[ -n "$name" ]] || usage
+  valid_name "$name" || die "invalid name '$name'"
+  local file; file="$(acct_file "$name")"
+  if [[ -f "$file" ]]; then
+    rm -f "$file"; info "deleted account '$name'"
+  else
+    [[ "$strict" == "yes" ]] && die "account '$name' does not exist"
+    info "account '$name' not found (nothing to delete)"
+  fi
+}
+
+cmd_list() {
+  [[ -d "$ACCT_DIR" ]] || { info "no accounts (dir missing: $ACCT_DIR)"; return 0; }
+  local found="no" f n
+  for f in "$ACCT_DIR"/*.env; do
+    [[ -e "$f" ]] || continue
+    found="yes"; n="$(basename "$f" .env)"; printf '%s\n' "$n"
+  done
+  [[ "$found" == "yes" ]] || info "no accounts in $ACCT_DIR"
+}
+
+cmd_show() {
+  local raw="no"
+  [[ "${1:-}" == "--raw" ]] && { raw="yes"; shift; }
+  local name="${1:-}"; [[ -n "$name" ]] || usage
+  local file; file="$(acct_file "$name")"
+  [[ -f "$file" ]] || die "account '$name' not found"
+  if [[ "$raw" == "yes" ]]; then
+    cat "$file"
+  else
+    sed -E 's/=(.{0,6}).*/=\1…[masked]/' "$file"
+  fi
+}
+
+[[ $# -gt 0 ]] || usage
+sub="$1"; shift
+case "$sub" in
+  add)            cmd_add  "$@" ;;
+  rm|delete|del)  cmd_rm   "$@" ;;
+  list|ls)        cmd_list "$@" ;;
+  show|cat)       cmd_show "$@" ;;
+  -h|--help|help) usage 0 ;;
+  *) die "unknown command: $sub (try: tf-account --help)" ;;
+esac
