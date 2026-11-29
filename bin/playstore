@@ -1,0 +1,470 @@
+#!/usr/bin/env bash
+# Build the Flutter project you're in as an Android App Bundle and upload it to
+# Google Play. Signs with the project's android/key.properties, or, when the
+# project has none (keystores are usually git-ignored), with the app's keystore
+# kept on this Mac. Run it from anywhere inside the project.
+#
+#   playstore-<account>                    build and upload (track: production, rolled out)
+#   ... --track internal|alpha|beta|production
+#   ... --draft                            upload without releasing (production review waits for you)
+#   ... --version 1.4.0 --build 140        exactly this version / version code
+#   ... --dart-define=KEY=VALUE   passed to flutter (repeatable; also
+#       --dart-define-from-file=env.json)
+#   ... --no-upload                        build the .aab only
+#   playstore --apk                        a release APK uploaded to OneDrive (no Play account),
+#                                          as $APK_REMOTE/<project>.apk (replaces the last one)
+#   playstore --accounts                   list the accounts
+#   playstore --link                       make a playstore-<account> command per account
+#
+# Accounts: one file per Google Play developer account in
+# ~/.config/playstore/accounts/<account>.env, then run "playstore --link":
+#   PLAY_JSON_BASE64=...    the service account's JSON key, base64 (base64 -i key.json | pbcopy)
+# The service account needs "Release apps to testing tracks" / "Release to
+# production" for the app in Play Console (Users and permissions).
+#
+# APK uploads (--apk) go through rclone to the folder in ~/.config/playstore/apk.env:
+#   APK_REMOTE=onedrive-alalmiya:Applications/auto-upload
+# (rclone config create onedrive-alalmiya onedrive drive_type=business), and the
+# share link is printed (and shown in Team Lead Hub). One file per project: a new
+# build replaces it, so its link stays the same. With SLACK_BOT_TOKEN and
+# SLACK_CHANNEL in the same file, the APK link is posted to Slack too (the bot
+# needs chat:write and to be in the channel).
+#
+# Keystores on this Mac, one file per app (package name), for repos without one:
+#   ~/.config/playstore/keystores/<package>.env
+#     KEYSTORE_BASE64=...   the upload keystore (.jks), base64
+#     KEYSTORE_PASSWORD=... KEY_ALIAS=... KEY_PASSWORD=...
+#   playstore --add-keystore <package> <file.jks>   makes it (asks for the passwords)
+#
+# - Kotlin, Android Gradle Plugin and Gradle below the minimum the Flutter on
+#   this Mac accepts are raised to that minimum in the build copy only (read
+#   from Flutter's DependencyVersionChecker.kt), so older projects still build.
+# - Package name is read from android/app/build.gradle(.kts) (applicationId).
+# - Version: pubspec.yaml's unless --version. Version code: one above the
+#   highest code on any Play track (asked from Play), unless --build. A
+#   versionCode / versionName hardcoded in build.gradle is replaced by
+#   Flutter's in the build copy only.
+# - Builds in a git worktree under ~/Library/Caches/playstore/<project>.
+# - The first upload of a new app must be done once by hand in Play Console.
+
+set -uo pipefail
+
+HELP_LINES='2,45p'
+ACCOUNTS_DIR="$HOME/.config/playstore/accounts"
+KEYSTORES_DIR="$HOME/.config/playstore/keystores"
+# The last version code uploaded per package, since Play does not list codes used by drafts.
+CODES_DIR="$HOME/.config/playstore/version-codes"
+SELF=$(readlink "$0" 2>/dev/null || echo "$0")
+SELF_DIR=$(cd "$(dirname "$0")" && pwd)
+CMD=$(basename "$0")
+
+gh_annotate() { [ -n "${GITHUB_ACTIONS:-}" ] && printf '::%s title=%s::%s\n' "$1" "$2" "$3"; return 0; }
+die() {
+  echo "✗ $1"
+  gh_annotate error "Play failed" "$1"
+  osascript -e 'display notification "Build failed" with title "Google Play" sound name "Basso"' 2>/dev/null
+  exit 1
+}
+
+list_accounts() {
+  ls "$ACCOUNTS_DIR"/*.env 2>/dev/null | xargs -n1 basename 2>/dev/null | sed 's/\.env$//' || true
+}
+link_accounts() {
+  local a
+  for a in $(list_accounts); do
+    ln -sf "$SELF" "$SELF_DIR/playstore-$a"
+    echo "✓ playstore-$a"
+  done
+}
+
+# playstore --add-keystore <package> <file.jks>: keep an app's upload keystore on this Mac.
+add_keystore() {
+  local pkg=$1 file=$2 out sp kp alias
+  [[ "$pkg" =~ ^[A-Za-z0-9_.]+$ ]] && [ -f "$file" ] || { echo "Usage: playstore --add-keystore <package> <file.jks>"; return 1; }
+  read -r -p "Key alias: " alias
+  read -r -s -p "Keystore password: " sp; echo
+  read -r -s -p "Key password (Enter = same): " kp; echo
+  kp=${kp:-$sp}
+  mkdir -p "$KEYSTORES_DIR" && chmod 700 "$KEYSTORES_DIR"
+  out="$KEYSTORES_DIR/$pkg.env"
+  ( umask 077
+    { printf 'KEYSTORE_BASE64=%s\n' "$(base64 -i "$file" | tr -d '\n')"
+      printf 'KEYSTORE_PASSWORD=%q\nKEY_ALIAS=%q\nKEY_PASSWORD=%q\n' "$sp" "$alias" "$kp"; } >"$out" )
+  echo "✓ $out"
+}
+
+ACCOUNT=""
+case "$CMD" in playstore-*) ACCOUNT=${CMD#playstore-} ;; esac
+
+TRACK=production
+STATUS=completed
+UPLOAD=1
+APK=0
+FORCED_VERSION=""
+FORCED_BUILD=""
+DART_ARGS=()
+# --dart-define-from-file paths are made absolute: the build runs in another folder.
+abs_path() {
+  [ -f "$1" ] || { echo "✗ No such file: $1" >&2; return 1; }
+  echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+}
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --track) TRACK="$2"; shift 2 ;;
+    --draft) STATUS=draft; shift ;;
+    --version) FORCED_VERSION="$2"; shift 2 ;;
+    --build) FORCED_BUILD="$2"; shift 2 ;;
+    --dart-define=*|--dart-define-from-file=*)
+      opt=${1%%=*}; val=${1#*=}
+      [ "$opt" = --dart-define-from-file ] && { val=$(abs_path "$val") || exit 1; }
+      DART_ARGS+=("$opt=$val"); shift ;;
+    --dart-define|--dart-define-from-file)
+      [ -n "${2:-}" ] || { echo "✗ $1 needs a value"; exit 1; }
+      val=$2; [ "$1" = --dart-define-from-file ] && { val=$(abs_path "$val") || exit 1; }
+      DART_ARGS+=("$1=$val"); shift 2 ;;
+    --no-upload) UPLOAD=0; shift ;;
+    --apk) APK=1; shift ;;
+    --accounts) list_accounts; exit 0 ;;
+    --link) link_accounts; exit 0 ;;
+    --add-keystore) add_keystore "${2:-}" "${3:-}"; exit $? ;;
+    -h|--help) sed -n "$HELP_LINES" "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "Unknown option: $1 (try --help)"; exit 1 ;;
+  esac
+done
+
+case "$TRACK" in internal|alpha|beta|production) ;; *) die "Unknown track: $TRACK" ;; esac
+[ -z "$FORCED_VERSION" ] || [[ "$FORCED_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || die "--version must look like 1.4.0"
+[ -z "$FORCED_BUILD" ] || [[ "$FORCED_BUILD" =~ ^[0-9]+$ ]] || die "--build must be a number"
+
+# ---------------------------------------------------------------- account
+KEY_JSON=""
+# The Play key and a keystore written from this Mac's copy never stay on disk.
+cleanup() {
+  [ -n "$KEY_JSON" ] && rm -f "$KEY_JSON"
+  [ -n "${SRC:-}" ] && [ -n "${REPO:-}" ] && [ ! -f "$REPO/android/key.properties" ] &&
+    rm -f "$SRC/android/app/upload-keystore.jks" "$SRC/android/key.properties"
+  return 0
+}
+trap cleanup EXIT
+APK_REMOTE=""
+if [ "$APK" = 1 ] && [ "$UPLOAD" = 1 ]; then
+  [ -f "$HOME/.config/playstore/apk.env" ] && . "$HOME/.config/playstore/apk.env"
+  [ -n "$APK_REMOTE" ] || die "APK_REMOTE is not set in ~/.config/playstore/apk.env"
+  command -v rclone >/dev/null || die "rclone is not installed (brew install rclone)"
+elif [ "$UPLOAD" = 1 ]; then
+  [ -n "$ACCOUNT" ] || die "Run it as playstore-<account> (see playstore --accounts), or add --no-upload"
+  ENV_FILE="$ACCOUNTS_DIR/$ACCOUNT.env"
+  [ -f "$ENV_FILE" ] || die "No account file $ENV_FILE (then run playstore --link)"
+  PLAY_JSON_BASE64=""
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  [ -n "$PLAY_JSON_BASE64" ] || die "PLAY_JSON_BASE64 is missing in $ENV_FILE"
+  # mktemp creates the file only readable by you; the key is written into it.
+  KEY_JSON=$(mktemp "${TMPDIR:-/tmp}/playstore-key.XXXXXX")
+  printf '%s' "$PLAY_JSON_BASE64" | tr -d '[:space:]' | base64 --decode >"$KEY_JSON" 2>/dev/null ||
+    die "PLAY_JSON_BASE64 in $ENV_FILE is not valid base64"
+  grep -q '"private_key"' "$KEY_JSON" || die "PLAY_JSON_BASE64 in $ENV_FILE is not a service account JSON key"
+  command -v fastlane >/dev/null || die "fastlane is not installed (brew install fastlane)"
+fi
+
+# ---------------------------------------------------------------- project
+REPO=$(git rev-parse --show-toplevel 2>/dev/null) || die "Not inside a git repository"
+[ -f "$REPO/pubspec.yaml" ] && [ -d "$REPO/android/app" ] || die "$REPO is not a Flutter project with an Android app"
+GRADLE=$(ls "$REPO/android/app/build.gradle.kts" "$REPO/android/app/build.gradle" 2>/dev/null | head -1)
+[ -n "$GRADLE" ] || die "No android/app/build.gradle(.kts)"
+PACKAGE=$(grep -E '^[[:space:]]*applicationId[[:space:]]*=?[[:space:]]*"' "$GRADLE" | head -1 | sed -E 's/.*"([^"]+)".*/\1/')
+[ -n "$PACKAGE" ] || die "No applicationId in $GRADLE"
+KEYSTORE_ENV="$KEYSTORES_DIR/$PACKAGE.env"
+# An APK can be signed with this Mac's debug key when the app has no upload keystore yet
+# (e.g. not on the store): testers can install it, Google Play would refuse it.
+DEBUG_SIGNING=0
+if [ ! -f "$REPO/android/key.properties" ] && [ ! -f "$KEYSTORE_ENV" ] && [ "$APK" = 1 ]; then
+  [ -f "$HOME/.android/debug.keystore" ] || die "No upload keystore for $PACKAGE and no debug keystore (~/.android/debug.keystore)"
+  DEBUG_SIGNING=1
+fi
+[ -f "$REPO/android/key.properties" ] || [ -f "$KEYSTORE_ENV" ] || [ "$DEBUG_SIGNING" = 1 ] ||
+  die "No upload keystore for $PACKAGE: the project has no android/key.properties and $KEYSTORE_ENV is missing (playstore --add-keystore $PACKAGE <file.jks>)"
+
+FLUTTER=$(command -v flutter) || die "flutter is not on your PATH"
+PROJECT=$(basename "$REPO" | tr -c 'A-Za-z0-9._-\n' '-')-$(printf '%s' "$REPO" | shasum | cut -c1-6)
+STATE="$HOME/Library/Caches/playstore/$PROJECT"
+SRC="$STATE/src"
+LOGS="$STATE/logs/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$LOGS"
+
+echo "Google Play build of $(basename "$REPO") ($PACKAGE)"
+echo "  track $TRACK$([ "$STATUS" = draft ] && echo ' (draft)') · account ${ACCOUNT:-none} · logs: $LOGS"
+echo
+
+START=$SECONDS
+step() { # step <n> <name> <command…>
+  local n=$1 name=$2 t0=$SECONDS
+  shift 2
+  LAST_LOG="$LOGS/$n-$(echo "$name" | tr 'A-Z ' 'a-z-').log"
+  if "$@" >"$LAST_LOG" 2>&1; then
+    printf '✓ %-22s %ss\n' "$name" $((SECONDS - t0))
+  else
+    printf '✗ %-22s failed\n\n' "$name"
+    tail -n 40 "$LAST_LOG"
+    printf '\nFull log: %s\n' "$LAST_LOG"
+    # fastlane and Gradle say why on a line starting with [!] or "* What went wrong".
+    local why
+    why=$(grep -E '^\[!\]|Google Api Error|What went wrong' -A1 "$LAST_LOG" | grep -vE '^--$|What went wrong' | head -1 | sed -E 's/\x1b\[[0-9;]*m//g; s/^\[!\] *//' | cut -c1-300)
+    die "$name failed${why:+: $why}"
+  fi
+}
+
+# ---------------------------------------------------------------- steps
+get_source() {
+  git -C "$REPO" worktree prune
+  if [ -e "$SRC/.git" ] && git -C "$SRC" rev-parse --git-dir >/dev/null 2>&1; then
+    git -C "$SRC" checkout --force --detach "$(git -C "$REPO" rev-parse HEAD)"
+    git -C "$SRC" reset --hard
+    git -C "$SRC" clean -fd
+  else
+    rm -rf "$SRC"
+    git -C "$REPO" worktree add --force --detach "$SRC" "$(git -C "$REPO" rev-parse HEAD)"
+  fi
+  # This folder's uncommitted work goes on top, as with testflight.
+  local f
+  while IFS= read -r -d '' f; do
+    if [ -e "$REPO/$f" ] || [ -L "$REPO/$f" ]; then
+      mkdir -p "$(dirname "$SRC/$f")"; rm -rf "${SRC:?}/$f"; cp -a "$REPO/$f" "$SRC/$f"
+    else
+      rm -f "${SRC:?}/$f"
+    fi
+  done < <(git -C "$REPO" ls-files -z --modified --others --exclude-standard)
+  # key.properties and the keystore are often ignored by git: copy them in.
+  [ -f "$REPO/android/key.properties" ] && cp "$REPO/android/key.properties" "$SRC/android/key.properties"
+  git -C "$SRC" log -1 --oneline
+}
+
+# key.properties often holds an absolute path from someone's machine: point it
+# at the keystore if it sits in android/ or android/app/ instead.
+fix_signing() {
+  local props="$SRC/android/key.properties" store name
+  if [ "$DEBUG_SIGNING" = 1 ]; then
+    # The Android debug key, as key.properties, so a release signing config finds a keystore.
+    printf 'storePassword=android\nkeyPassword=android\nkeyAlias=androiddebugkey\nstoreFile=%s\n' \
+      "$HOME/.android/debug.keystore" >"$props"
+    echo "No upload keystore for $PACKAGE: signed with this Mac's debug key"
+    return 0
+  fi
+  if [ ! -f "$REPO/android/key.properties" ]; then
+    # The app's keystore kept on this Mac: written into the build copy only.
+    ( KEYSTORE_BASE64="" KEYSTORE_PASSWORD="" KEY_ALIAS="" KEY_PASSWORD=""
+      # shellcheck disable=SC1090
+      . "$KEYSTORE_ENV"
+      [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEYSTORE_PASSWORD" ] || { echo "$KEYSTORE_ENV is incomplete"; exit 1; }
+      umask 077
+      printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode >"$SRC/android/app/upload-keystore.jks" || exit 1
+      printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=%s\n' \
+        "$KEYSTORE_PASSWORD" "${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" "$KEY_ALIAS" "$SRC/android/app/upload-keystore.jks" >"$props"
+    ) || return 1
+    echo "Keystore from $KEYSTORE_ENV"
+    return 0
+  fi
+  store=$(grep -E '^[[:space:]]*storeFile[[:space:]]*=' "$props" | head -1 | sed -E 's/^[[:space:]]*storeFile[[:space:]]*=[[:space:]]*//' | tr -d '\r')
+  [ -n "$store" ] || { echo "No storeFile in key.properties"; return 1; }
+  # Gradle resolves storeFile against android/app.
+  case "$store" in /*) [ -f "$store" ] && return 0 ;; *) [ -f "$SRC/android/app/$store" ] && return 0 ;; esac
+  name=$(basename "$store")
+  for dir in android/app android; do
+    if [ -f "$REPO/$dir/$name" ]; then
+      [ -f "$SRC/$dir/$name" ] || cp "$REPO/$dir/$name" "$SRC/$dir/$name"
+      sed -i '' -E "s|^[[:space:]]*storeFile[[:space:]]*=.*|storeFile=$SRC/$dir/$name|" "$props"
+      echo "storeFile → $dir/$name"
+      return 0
+    fi
+  done
+  echo "Keystore $store not found (looked in android/ and android/app/)"
+  return 1
+}
+
+# Flutter's --build-name/--build-number win only when build.gradle uses them.
+use_flutter_version() {
+  local g="$SRC/android/app/$(basename "$GRADLE")"
+  if grep -qE '^[[:space:]]*versionCode[[:space:]]*=?[[:space:]]*[0-9]+' "$g" || grep -qE '^[[:space:]]*versionName[[:space:]]*=?[[:space:]]*"' "$g"; then
+    if [[ "$g" == *.kts ]]; then
+      sed -i '' -E 's/^([[:space:]]*)versionCode[[:space:]]*=[[:space:]]*[0-9]+/\1versionCode = flutter.versionCode/; s/^([[:space:]]*)versionName[[:space:]]*=[[:space:]]*"[^"]*"/\1versionName = flutter.versionName/' "$g"
+    else
+      sed -i '' -E 's/^([[:space:]]*)versionCode[[:space:]]+[0-9]+/\1versionCode flutter.versionCode/; s/^([[:space:]]*)versionName[[:space:]]+"[^"]*"/\1versionName flutter.versionName/' "$g"
+    fi
+    echo "Hardcoded versionCode/versionName replaced by Flutter's (build copy only)"
+  fi
+}
+
+# The lowest Kotlin / AGP / Gradle the active Flutter accepts, as "x.y.z" (empty when unknown).
+flutter_min() { # flutter_min KGP|AGP|Gradle
+  local f="$FLUTTER_ROOT_DIR/packages/flutter_tools/gradle/src/main/kotlin/DependencyVersionChecker.kt"
+  grep -E "val error$1Version[^=]*=" "$f" 2>/dev/null | head -1 | grep -oE '[0-9]+, *[0-9]+, *[0-9]+' | tr -d ' ' | tr ',' '.'
+}
+# True when version $1 is lower than $2.
+ver_lt() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]; }
+
+# Older projects pin a Kotlin / AGP / Gradle that this Mac's Flutter refuses. Raise
+# them to Flutter's minimum in the build copy (the repo keeps its own versions).
+android_toolchain() {
+  local a="$SRC/android" settings build wrapper min cur f
+  settings=$(ls "$a/settings.gradle.kts" "$a/settings.gradle" 2>/dev/null | head -1)
+  build=$(ls "$a/build.gradle.kts" "$a/build.gradle" 2>/dev/null | head -1)
+  wrapper="$a/gradle/wrapper/gradle-wrapper.properties"
+  echo "Flutter minimums: Kotlin $(flutter_min KGP) · AGP $(flutter_min AGP) · Gradle $(flutter_min Gradle)"
+
+  # Kotlin: plugins { id("org.jetbrains.kotlin.android") version "x" } or ext.kotlin_version = 'x'
+  min=$(flutter_min KGP)
+  for f in $settings $build; do
+    cur=$(grep -oE 'org\.jetbrains\.kotlin\.android"?\)?[[:space:]]+version[[:space:]]*\(?"[0-9.]+' "$f" | grep -oE '[0-9][0-9.]*$' | head -1)
+    if [ -n "$min" ] && [ -n "$cur" ] && ver_lt "$cur" "$min"; then
+      sed -i '' -E "s/(org\.jetbrains\.kotlin\.android\"?\)?[[:space:]]+version[[:space:]]*\(?\")$cur/\1$min/" "$f"
+      echo "Kotlin $cur → $min ($(basename "$f"))"
+    fi
+    cur=$(grep -oE "kotlin_version[[:space:]]*=[[:space:]]*['\"][0-9.]+" "$f" | grep -oE '[0-9][0-9.]*$' | head -1)
+    if [ -n "$min" ] && [ -n "$cur" ] && ver_lt "$cur" "$min"; then
+      sed -i '' -E "s/(kotlin_version[[:space:]]*=[[:space:]]*['\"])$cur/\1$min/" "$f"
+      echo "Kotlin $cur → $min ($(basename "$f"))"
+    fi
+  done
+
+  # AGP: plugins { id("com.android.application") version "x" } or classpath 'com.android.tools.build:gradle:x'
+  min=$(flutter_min AGP)
+  for f in $settings $build; do
+    cur=$(grep -oE 'com\.android\.application"?\)?[[:space:]]+version[[:space:]]*\(?"[0-9.]+' "$f" | grep -oE '[0-9][0-9.]*$' | head -1)
+    if [ -n "$min" ] && [ -n "$cur" ] && ver_lt "$cur" "$min"; then
+      sed -i '' -E "s/(com\.android\.(application|library)\"?\)?[[:space:]]+version[[:space:]]*\(?\")$cur/\1$min/" "$f"
+      echo "AGP $cur → $min ($(basename "$f"))"
+    fi
+    cur=$(grep -oE 'com\.android\.tools\.build:gradle:[0-9.]+' "$f" | grep -oE '[0-9][0-9.]*$' | head -1)
+    if [ -n "$min" ] && [ -n "$cur" ] && ver_lt "$cur" "$min"; then
+      sed -i '' -E "s/(com\.android\.tools\.build:gradle:)$cur/\1$min/" "$f"
+      echo "AGP $cur → $min ($(basename "$f"))"
+    fi
+  done
+
+  # Gradle: distributionUrl=…/gradle-x-all.zip
+  min=$(flutter_min Gradle); min=${min%.0}
+  cur=$(grep -oE 'gradle-[0-9.]+-(all|bin)\.zip' "$wrapper" 2>/dev/null | grep -oE '[0-9][0-9.]*[0-9]' | head -1)
+  if [ -n "$min" ] && [ -n "$cur" ] && ver_lt "$cur" "$min"; then
+    sed -i '' -E "s/gradle-$cur-(all|bin)\.zip/gradle-$min-\1.zip/" "$wrapper"
+    echo "Gradle $cur → $min"
+  fi
+  return 0
+}
+
+# Highest version code on any track, from Play.
+play_max_code() {
+  local t codes max=0
+  for t in internal alpha beta production; do
+    codes=$(fastlane run google_play_track_version_codes package_name:"$PACKAGE" track:"$t" json_key:"$KEY_JSON" 2>/dev/null |
+      grep -oE 'Result: \[[0-9, ]*\]' | grep -oE '[0-9]+' || true)
+    for c in $codes; do [ "$c" -gt "$max" ] && max=$c; done
+  done
+  echo "$max"
+}
+
+pub_get() { cd "$SRC" && "$FLUTTER" pub get; }
+build_aab() {
+  cd "$SRC" && "$FLUTTER" build appbundle --release --no-pub --build-name "$BUILD_NAME" --build-number "$BUILD_NUMBER" ${DART_ARGS[@]+"${DART_ARGS[@]}"}
+}
+build_apk() {
+  cd "$SRC" && "$FLUTTER" build apk --release --no-pub --build-name "$BUILD_NAME" --build-number "$BUILD_NUMBER" ${DART_ARGS[@]+"${DART_ARGS[@]}"}
+}
+APK_NAME=""
+APK_URL=""
+upload_apk() {
+  local dest="$APK_REMOTE/$APK_NAME"
+  rclone copyto "$SRC/build/app/outputs/flutter-apk/app-release.apk" "$dest" &&
+    APK_URL=$(rclone link "$dest" 2>/dev/null | tail -1) && echo "$APK_URL" >"$STATE/last-apk-url"
+}
+# Slack: "<project> <version> (<build>)" with the folder and APK links. Never fails the build.
+post_to_slack() {
+  [ -n "${SLACK_BOT_TOKEN:-}" ] && [ -n "${SLACK_CHANNEL:-}" ] || return 0
+  local text resp
+  text=$(printf '📦 *%s* %s (%s) APK%s\n⬇️ %s' \
+    "$PROJECT_NAME" "$BUILD_NAME" "$BUILD_NUMBER" "$([ "$DEBUG_SIGNING" = 1 ] && echo ' · debug key')" "${APK_URL:-$APK_NAME}")
+  resp=$(python3 -c 'import json,sys; print(json.dumps({"channel": sys.argv[1], "text": sys.argv[2], "unfurl_links": False}))' \
+      "$SLACK_CHANNEL" "$text" |
+    curl -s -X POST https://slack.com/api/chat.postMessage \
+      -H "Authorization: Bearer $SLACK_BOT_TOKEN" -H 'Content-Type: application/json; charset=utf-8' --data @-)
+  if printf '%s' "$resp" | grep -q '"ok":true'; then
+    echo "  ✓ posted to Slack"
+  else
+    echo "  ⚠ Slack: $(printf '%s' "$resp" | grep -oE '"error":"[^"]*"' || echo 'no answer')"
+  fi
+}
+upload() {
+  fastlane run upload_to_play_store package_name:"$PACKAGE" json_key:"$KEY_JSON" \
+    aab:"$SRC/build/app/outputs/bundle/release/app-release.aab" track:"$TRACK" release_status:"$STATUS" \
+    skip_upload_metadata:true skip_upload_changelogs:true skip_upload_images:true skip_upload_screenshots:true \
+    skip_upload_apk:true
+}
+
+step 1 "Get source" get_source
+step 2 "Signing" fix_signing
+step 3 "Version" use_flutter_version
+FLUTTER_ROOT_DIR=$(cd "$(dirname "$(readlink -f "$FLUTTER")")/.." && pwd)
+step 3 "Android toolchain" android_toolchain
+
+PUBSPEC_VERSION=$(grep '^version:' "$SRC/pubspec.yaml" | sed 's/version: *//; s/+.*//')
+BUILD_NAME=${FORCED_VERSION:-$PUBSPEC_VERSION}
+if [ -n "$FORCED_BUILD" ]; then
+  BUILD_NUMBER=$FORCED_BUILD
+elif [ "$UPLOAD" = 1 ] && [ "$APK" = 0 ]; then
+  max=$(play_max_code)
+  # Play does not list codes used by drafts; also take the last code this Mac uploaded.
+  last=$(cat "$CODES_DIR/$PACKAGE" 2>/dev/null || echo 0)
+  [ "${last:-0}" -gt "$max" ] && max=$last
+  BUILD_NUMBER=$((max + 1))
+  echo "  ℹ highest version code on Play (or uploaded from this Mac): $max → building $BUILD_NUMBER"
+else
+  BUILD_NUMBER=$(grep '^version:' "$SRC/pubspec.yaml" | sed -n 's/.*+//p')
+  BUILD_NUMBER=${BUILD_NUMBER:-1}
+fi
+echo "  version $BUILD_NAME ($BUILD_NUMBER)"
+
+step 4 "flutter pub get" pub_get
+if [ "$APK" = 1 ]; then
+  PROJECT_NAME=$(basename "$REPO")
+  # One file per project, replaced by each build (the version is in Slack and the hub).
+  APK_NAME="$PROJECT_NAME.apk"
+  step 5 "Build APK" build_apk
+  if [ "$UPLOAD" = 1 ]; then
+    step 6 "Upload APK" upload_apk
+    APK_URL=$(cat "$STATE/last-apk-url" 2>/dev/null)
+  fi
+  printf '\n✓ Done in %ss — version %s (%s)\n' $((SECONDS - START)) "$BUILD_NAME" "$BUILD_NUMBER"
+  if [ "$UPLOAD" = 1 ]; then
+    echo "  $APK_REMOTE/$APK_NAME"
+    [ -n "$APK_URL" ] && echo "  $APK_URL"
+    gh_annotate notice "APK build" "$BUILD_NAME ($BUILD_NUMBER) uploaded ${APK_URL:-$APK_NAME}"
+    [ "$DEBUG_SIGNING" = 1 ] && gh_annotate warning "APK signing" "Signed with the debug key: the app has no upload keystore yet"
+    post_to_slack
+  else
+    echo "  .apk: $SRC/build/app/outputs/flutter-apk/app-release.apk"
+  fi
+  osascript -e 'display notification "APK ready" with title "Android APK"' 2>/dev/null
+  exit 0
+fi
+step 5 "Build app bundle" build_aab
+
+if [ "$UPLOAD" = 1 ]; then
+  # A code Play already saw (a draft, a deleted release) is refused: build once more above it.
+  # (no GitHub annotation from this first try: the retry decides what the hub shows)
+  if ! (GITHUB_ACTIONS="" step 6 "Upload to Google Play" upload); then
+    used=$(grep -oE 'Version code [0-9]+ has already been used' "$LOGS"/6-*.log 2>/dev/null | grep -oE '[0-9]+' | head -1)
+    [ -n "$used" ] && [ -z "$FORCED_BUILD" ] || exit 1
+    BUILD_NUMBER=$((used + 1))
+    printf '  ℹ version code %s was already used on Play, building again as %s\n' "$used" "$BUILD_NUMBER"
+    step 5 "Build app bundle" build_aab
+    step 6 "Upload to Google Play" upload
+  fi
+  mkdir -p "$CODES_DIR" && echo "$BUILD_NUMBER" >"$CODES_DIR/$PACKAGE"
+fi
+
+printf '\n✓ Done in %ss — version %s (%s)\n' $((SECONDS - START)) "$BUILD_NAME" "$BUILD_NUMBER"
+gh_annotate notice "Play build" "$BUILD_NAME ($BUILD_NUMBER)$([ "$UPLOAD" = 1 ] && echo " uploaded to $TRACK")"
+if [ "$UPLOAD" = 0 ]; then
+  echo "  .aab: $SRC/build/app/outputs/bundle/release/app-release.aab"
+fi
+osascript -e 'display notification "Upload done" with title "Google Play"' 2>/dev/null
+exit 0

@@ -1,0 +1,602 @@
+#!/usr/bin/env bash
+# Build the Flutter project you're in, exactly as it is (uncommitted changes
+# included), and upload it to TestFlight without opening Xcode. Shows a
+# timer and a percentage. Run it from anywhere inside the project.
+#
+#   testflight                  sign and upload with the account in Xcode
+#   testflight-<account>        sign and upload with that account's API key
+#   ... --no-upload             build the .ipa only, no upload
+#   ... --ref origin/stg        a git branch instead of this folder
+#   ... --team ABCDE12345 --bundle com.x.y --country eg   overrides
+#   ... --version 1.4.0 --build 140   exactly this version / build number
+#   ... --dart-define=KEY=VALUE   passed to flutter (repeatable; also
+#       --dart-define-from-file=env.json)
+#   testflight --accounts       list the accounts
+#   testflight --link           make a testflight-<account> command per account
+#
+# Accounts: one file per App Store Connect account in
+# ~/.config/testflight/accounts/<account>.env, then run "testflight --link":
+#   ASC_KEY_ID=XXXXXXXXXX
+#   ASC_ISSUER_ID=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
+#   ASC_KEY_PATH=$HOME/.appstoreconnect/private_keys/AuthKey_XXXXXXXXXX.p8
+#   TEAM_ID=ABCDE12345        # optional: signs with this team, not the project's
+# ASC_KEY_PATH can be left out when AuthKey_<ASC_KEY_ID>.p8 sits next to the
+# .env file or in ~/.appstoreconnect/private_keys/, or replaced by
+# ASC_KEY_P8_BASE64 (the key file's content in base64, as kept for CI).
+#
+# - Team and bundle ID are read from ios/Runner.xcodeproj; store country for
+#   the version check defaults to sa.
+# - Builds in a git worktree under ~/Library/Caches/testflight/<project>.
+# - Uses the Flutter on your PATH; FLUTTER_VERSION=3.x.y pins another one
+#   (installed once in ~/flutter-versions/).
+# - Skips "flutter pub get" and "pod install" when nothing changed.
+# - Version: next patch when the pubspec one is live or closed on the store;
+#   build number = pubspec's (after the +, 1 when missing). Marks the build as no non-exempt encryption.
+
+set -uo pipefail
+
+HELP_LINES='2,32p'
+ACCOUNTS_DIR="$HOME/.config/testflight/accounts"
+SELF=$(readlink "$0" 2>/dev/null || echo "$0")
+case "$SELF" in /*) ;; *) SELF="$(cd "$(dirname "$0")" && pwd)/$SELF" ;; esac
+BIN_DIR=$(cd "$(dirname "$SELF")" && pwd)
+
+list_accounts() {
+  local f name
+  shopt -s nullglob
+  local files=("$ACCOUNTS_DIR"/*.env)
+  [ ${#files[@]} -gt 0 ] || { echo "No accounts yet. Add $ACCOUNTS_DIR/<account>.env (see --help)."; return; }
+  for f in "${files[@]}"; do
+    name=$(basename "$f" .env)
+    printf '  testflight-%-20s key %s%s\n' "$name" \
+      "$(sed -n 's/^ASC_KEY_ID=//p' "$f" | sed 's/[[:space:]]*#.*//' | tr -d "\"'")" \
+      "$(sed -n 's/^TEAM_ID=/ · team /p' "$f" | sed 's/[[:space:]]*#.*//' | tr -d "\"'")"
+  done
+}
+
+# One testflight-<account> command per .env file; drops ones left without a file.
+link_accounts() {
+  local f name l
+  mkdir -p "$ACCOUNTS_DIR"
+  chmod 700 "$HOME/.config/testflight" "$ACCOUNTS_DIR"
+  shopt -s nullglob
+  for l in "$BIN_DIR"/testflight-*; do
+    [ -L "$l" ] || continue
+    name=${l##*/testflight-}
+    [ -f "$ACCOUNTS_DIR/$name.env" ] || { rm -f "$l"; echo "  removed testflight-$name"; }
+  done
+  for f in "$ACCOUNTS_DIR"/*.env; do
+    name=$(basename "$f" .env)
+    chmod 600 "$f"
+    ln -sf "$SELF" "$BIN_DIR/testflight-$name"
+  done
+  list_accounts
+}
+
+# testflight-<account>: load that account before the options, so they win.
+ACCOUNT=""
+case "$(basename "$0")" in
+  testflight-*) ACCOUNT=${0##*/testflight-} ;;
+esac
+if [ -n "$ACCOUNT" ]; then
+  ENV_FILE="$ACCOUNTS_DIR/$ACCOUNT.env"
+  [ -f "$ENV_FILE" ] || { echo "✗ No account file $ENV_FILE (run testflight --link)"; exit 1; }
+  unset ASC_KEY_ID ASC_ISSUER_ID ASC_KEY_PATH
+  # shellcheck disable=SC1090
+  . "$ENV_FILE"
+  if [ -z "${ASC_KEY_PATH:-}" ]; then
+    for k in "$ACCOUNTS_DIR/AuthKey_${ASC_KEY_ID:-}.p8" \
+      "$HOME/.appstoreconnect/private_keys/AuthKey_${ASC_KEY_ID:-}.p8"; do
+      [ -f "$k" ] && { ASC_KEY_PATH=$k; break; }
+    done
+  fi
+  # Key pasted as base64 (as CI secrets keep it): written once next to the .env.
+  if [ -z "${ASC_KEY_PATH:-}" ] && [ -n "${ASC_KEY_P8_BASE64:-}" ]; then
+    ASC_KEY_PATH="$ACCOUNTS_DIR/AuthKey_${ASC_KEY_ID:-}.p8"
+    (umask 077; printf '%s' "$ASC_KEY_P8_BASE64" | base64 -D >"$ASC_KEY_PATH") ||
+      { rm -f "$ASC_KEY_PATH"; echo "✗ ASC_KEY_P8_BASE64 in $ENV_FILE is not valid base64"; exit 1; }
+  fi
+  [ -n "${ASC_KEY_PATH:-}" ] || {
+    echo "✗ No AuthKey_${ASC_KEY_ID:-}.p8 found; set ASC_KEY_PATH or ASC_KEY_P8_BASE64 in $ENV_FILE"
+    exit 1
+  }
+  for v in ASC_KEY_ID ASC_ISSUER_ID; do
+    [ -n "${!v:-}" ] || { echo "✗ $v is missing in $ENV_FILE"; exit 1; }
+  done
+  [ -f "$ASC_KEY_PATH" ] || { echo "✗ Key file not found: $ASC_KEY_PATH"; exit 1; }
+fi
+
+REF="" # empty: this folder's files, whatever branch it is on
+UPLOAD=1
+TEAM_ID=${TEAM_ID:-}
+BUNDLE_ID=${BUNDLE_ID:-}
+# Lookup country for the store version check (the default US store misses
+# apps that aren't sold there).
+STORE_COUNTRY=${STORE_COUNTRY:-sa}
+# Set by --version / --build: used as given, never bumped.
+FORCED_VERSION=""
+FORCED_BUILD=""
+DART_ARGS=()
+# --dart-define-from-file paths are made absolute: the build runs in another folder.
+abs_path() {
+  [ -f "$1" ] || { echo "✗ No such file: $1" >&2; return 1; }
+  echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ref) REF="$2"; shift 2 ;;
+    --no-upload) UPLOAD=0; shift ;;
+    --team) TEAM_ID="$2"; shift 2 ;;
+    --bundle) BUNDLE_ID="$2"; shift 2 ;;
+    --country) STORE_COUNTRY="$2"; shift 2 ;;
+    --version) FORCED_VERSION="$2"; shift 2 ;;
+    --build) FORCED_BUILD="$2"; shift 2 ;;
+    --dart-define=*|--dart-define-from-file=*)
+      opt=${1%%=*}; val=${1#*=}
+      [ "$opt" = --dart-define-from-file ] && { val=$(abs_path "$val") || exit 1; }
+      DART_ARGS+=("$opt=$val"); shift ;;
+    --dart-define|--dart-define-from-file)
+      [ -n "${2:-}" ] || { echo "✗ $1 needs a value"; exit 1; }
+      val=$2; [ "$1" = --dart-define-from-file ] && { val=$(abs_path "$val") || exit 1; }
+      DART_ARGS+=("$1=$val"); shift 2 ;;
+    --accounts) list_accounts; exit 0 ;;
+    --link) link_accounts; exit 0 ;;
+    -h|--help) sed -n "$HELP_LINES" "$SELF" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "Unknown option: $1 (try --help)"; exit 1 ;;
+  esac
+done
+
+REPO=$(git rev-parse --show-toplevel 2>/dev/null) ||
+  { echo "✗ Not inside a git repository"; exit 1; }
+# The Flutter app may sit in a subfolder of the repo (a monorepo): walk up
+# from here to the nearest folder with a pubspec.yaml and an ios/ app.
+APP_DIR=$PWD
+while [ ! -f "$APP_DIR/pubspec.yaml" ] || [ ! -d "$APP_DIR/ios" ]; do
+  [ "$APP_DIR" = "$REPO" ] || [ "$APP_DIR" = / ] && { APP_DIR=$REPO; break; }
+  APP_DIR=$(dirname "$APP_DIR")
+done
+# App folder relative to the repo root; empty when the app is the root.
+SUB=${APP_DIR#"$REPO"}; SUB=${SUB#/}
+PBXPROJ="$APP_DIR/ios/Runner.xcodeproj/project.pbxproj"
+[ -f "$APP_DIR/pubspec.yaml" ] && [ -f "$PBXPROJ" ] ||
+  { echo "✗ $APP_DIR is not a Flutter project with an iOS app"; exit 1; }
+
+# Most used value of a build setting in the Xcode project (skips test
+# targets and values that are themselves variables).
+pbx_setting() {
+  grep -E "^[[:space:]]*$1 = " "$PBXPROJ" | sed -E "s/.*= \"?([^\";]*)\"?;.*/\1/" |
+    grep -v -e 'Tests$' -e '\$' | sort | uniq -c | sort -rn | awk 'NR==1{print $2}'
+}
+[ -n "$TEAM_ID" ] || TEAM_ID=$(pbx_setting DEVELOPMENT_TEAM)
+[ -n "$BUNDLE_ID" ] || BUNDLE_ID=$(pbx_setting PRODUCT_BUNDLE_IDENTIFIER)
+[ -n "$TEAM_ID" ] || { echo "✗ No DEVELOPMENT_TEAM in the Xcode project; pass --team"; exit 1; }
+[ -n "$BUNDLE_ID" ] || { echo "✗ No bundle ID found in the Xcode project; pass --bundle"; exit 1; }
+
+LOCAL_BRANCH=$(git -C "$REPO" branch --show-current)
+# Named after the folder, plus a hash of its path: two checkouts of the same
+# project (yours and a CI runner's) each get their own build copy.
+PROJECT=$(basename "$APP_DIR" | tr -c 'A-Za-z0-9._-\n' '-')-$(printf '%s' "$APP_DIR" | shasum | cut -c1-6)
+
+# No spaces in these paths: Flutter's Xcode scripts don't like them.
+STATE="$HOME/Library/Caches/testflight/$PROJECT"
+# WT is the build copy of the whole repo; SRC is the Flutter app inside it.
+WT="$STATE/src"
+SRC="$WT${SUB:+/$SUB}"
+ARCHIVE="$STATE/Runner.xcarchive"
+EXPORT_DIR="$STATE/ipa"
+LOGS="$STATE/logs/$(date +%Y%m%d-%H%M%S)"
+TIMES="$STATE/step-times"
+STAMPS="$STATE/stamps"
+# Versions Apple refused (already released or closed), learned from uploads.
+CLOSED="$STATE/closed-versions"
+mkdir -p "$LOGS" "$STAMPS"
+touch "$TIMES" "$CLOSED"
+
+if [ -n "$FORCED_VERSION" ] && ! [[ "$FORCED_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
+  echo "✗ --version must look like 1.4.0"; exit 1
+fi
+if [ -n "$FORCED_BUILD" ] && ! [[ "$FORCED_BUILD" =~ ^[0-9]+$ ]]; then
+  echo "✗ --build must be a number"; exit 1
+fi
+BUILD_NUMBER=${FORCED_BUILD:-}
+FLUTTER_VERSION=${FLUTTER_VERSION:-}
+FLUTTER=""
+BUILD_NAME=""
+
+AUTH=()
+if [ -n "${ASC_KEY_ID:-}" ] && [ -n "${ASC_ISSUER_ID:-}" ] && [ -n "${ASC_KEY_PATH:-}" ]; then
+  AUTH=(-authenticationKeyPath "$ASC_KEY_PATH" -authenticationKeyID "$ASC_KEY_ID"
+    -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+fi
+
+for tool in git xcodebuild pod shasum; do
+  command -v "$tool" >/dev/null || { echo "✗ $tool is not installed"; exit 1; }
+done
+
+# ---------------------------------------------------------------- helpers
+
+# Hash of the given files (missing ones count as empty) plus the Flutter version.
+fingerprint() {
+  { echo "$FLUTTER_VERSION"; for f in "$@"; do echo "== $f"; cat "$f" 2>/dev/null; done; } |
+    shasum -a 256 | cut -d' ' -f1
+}
+
+pub_fingerprint() { fingerprint "$SRC/pubspec.yaml" "$SRC/pubspec.lock"; }
+pods_fingerprint() {
+  fingerprint "$SRC/pubspec.lock" "$SRC/ios/Podfile" "$SRC/ios/Podfile.lock"
+}
+
+pub_up_to_date() {
+  [ -f "$SRC/.dart_tool/package_config.json" ] &&
+    [ "$(cat "$STAMPS/pub" 2>/dev/null)" = "$(pub_fingerprint)" ]
+}
+
+pods_up_to_date() {
+  # CocoaPods' own check: what's installed matches the lock file
+  [ -f "$SRC/ios/Pods/Manifest.lock" ] &&
+    cmp -s "$SRC/ios/Podfile.lock" "$SRC/ios/Pods/Manifest.lock" &&
+    [ "$(cat "$STAMPS/pods" 2>/dev/null)" = "$(pods_fingerprint)" ]
+}
+
+# 0 when version $1 > $2 (x.y.z)
+ver_gt() {
+  local a1 a2 a3 b1 b2 b3
+  IFS=. read -r a1 a2 a3 <<<"$1"
+  IFS=. read -r b1 b2 b3 <<<"$2"
+  a1=${a1:-0} a2=${a2:-0} a3=${a3:-0} b1=${b1:-0} b2=${b2:-0} b3=${b3:-0}
+  [ "$a1" -ne "$b1" ] && { [ "$a1" -gt "$b1" ]; return; }
+  [ "$a2" -ne "$b2" ] && { [ "$a2" -gt "$b2" ]; return; }
+  [ "$a3" -gt "$b3" ]
+}
+
+bump_patch() {
+  local a b c
+  IFS=. read -r a b c <<<"$1"
+  echo "${a:-0}.${b:-0}.$((${c:-0} + 1))"
+}
+
+# The version on the App Store now (public lookup, no sign-in), or nothing.
+store_version() {
+  curl -fsS --max-time 8 "https://itunes.apple.com/lookup?bundleId=$BUNDLE_ID&country=$STORE_COUNTRY" 2>/dev/null |
+    plutil -extract results.0.version raw -o - - 2>/dev/null
+}
+
+# Lowest version >= $1 that is above the store version and not closed.
+pick_version() {
+  local v=$1 live
+  live=$(store_version)
+  while { [ -n "$live" ] && ! ver_gt "$v" "$live"; } || grep -qx "$v" "$CLOSED"; do
+    v=$(bump_patch "$v")
+  done
+  echo "$v"
+}
+
+# ---------------------------------------------------------------- steps
+
+step_source() {
+  local commit
+  if [ -n "$REF" ]; then
+    git -C "$REPO" fetch origin --prune
+    commit=$REF
+  else
+    commit=$(git -C "$REPO" rev-parse HEAD)
+  fi
+  git -C "$REPO" worktree prune
+  # The build copy is reused only while it is still a worktree of this repo.
+  # A CI checkout can wipe the repo's .git (and the worktree record with it).
+  if [ -e "$WT/.git" ] && git -C "$WT" rev-parse --git-dir >/dev/null 2>&1; then
+    git -C "$WT" checkout --force --detach "$commit"
+    git -C "$WT" reset --hard "$commit"
+    # Keep ignored files (Pods, build, .dart_tool) so the next build is faster
+    git -C "$WT" clean -fd
+  else
+    rm -rf "$WT"
+    git -C "$REPO" worktree add --force --detach "$WT" "$commit"
+  fi
+  git -C "$WT" log -1 --oneline
+  [ -n "$REF" ] && return 0
+
+  # Then lay this folder's uncommitted work on top: changed and new files
+  # copied over, deleted ones removed.
+  local f
+  while IFS= read -r -d '' f; do
+    if [ -e "$REPO/$f" ] || [ -L "$REPO/$f" ]; then
+      mkdir -p "$(dirname "$WT/$f")"
+      rm -rf "${WT:?}/$f"
+      cp -a "$REPO/$f" "$WT/$f"
+    else
+      rm -f "${WT:?}/$f"
+    fi
+    # Paths are repo-relative; only the app folder's changes are copied.
+  done < <(git -C "$REPO" ls-files -z --modified --others --exclude-standard -- "${SUB:-.}")
+  echo "Uncommitted changes copied:"
+  git -C "$WT" status --short -- "${SUB:-.}"
+}
+
+step_flutter() {
+  if [ -n "$PINNED" ]; then
+    local dir="$HOME/flutter-versions/$PINNED"
+    if [ ! -x "$dir/bin/flutter" ]; then
+      rm -rf "$dir"
+      mkdir -p "$HOME/flutter-versions"
+      git clone --depth 1 --branch "$PINNED" \
+        https://github.com/flutter/flutter.git "$dir"
+    fi
+  fi
+  "$FLUTTER" --version
+}
+
+step_pub() {
+  cd "$SRC"
+  rm -f "$STAMPS/pub"
+  "$FLUTTER" pub get
+  pub_fingerprint >"$STAMPS/pub"
+}
+
+step_config() {
+  cd "$SRC"
+  echo "Version $BUILD_NAME ($BUILD_NUMBER)"
+  # --no-pub: dependencies were handled by the step before
+  "$FLUTTER" build ios --config-only --release --no-codesign --no-pub \
+    --build-name "$BUILD_NAME" --build-number "$BUILD_NUMBER" ${DART_ARGS[@]+"${DART_ARGS[@]}"}
+}
+
+step_pods() {
+  cd "$SRC/ios"
+  rm -f "$STAMPS/pods"
+  pod install
+  pods_fingerprint >"$STAMPS/pods"
+}
+
+step_archive() {
+  local plist="$SRC/ios/Runner/Info.plist"
+  # No encryption beyond HTTPS: answers Apple's export compliance question,
+  # so testers get the build right after processing.
+  /usr/libexec/PlistBuddy -c "Print :ITSAppUsesNonExemptEncryption" "$plist" >/dev/null 2>&1 ||
+    /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$plist"
+  rm -rf "$ARCHIVE"
+  cd "$SRC"
+  xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner \
+    -configuration Release -destination 'generic/platform=iOS' \
+    -archivePath "$ARCHIVE" -allowProvisioningUpdates \
+    DEVELOPMENT_TEAM="$TEAM_ID" ${AUTH[@]+"${AUTH[@]}"} archive
+}
+
+step_export() {
+  local destination=export
+  [ "$UPLOAD" = 1 ] && destination=upload
+  rm -rf "$EXPORT_DIR"
+  cat > "$STATE/ExportOptions.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>method</key><string>app-store-connect</string>
+  <key>destination</key><string>$destination</string>
+  <key>teamID</key><string>$TEAM_ID</string>
+  <key>signingStyle</key><string>automatic</string>
+  <key>uploadSymbols</key><true/>
+  <key>manageAppVersionAndBuildNumber</key><false/>
+</dict></plist>
+PLIST
+  xcodebuild -exportArchive -archivePath "$ARCHIVE" \
+    -exportOptionsPlist "$STATE/ExportOptions.plist" \
+    -exportPath "$EXPORT_DIR" -allowProvisioningUpdates \
+    ${AUTH[@]+"${AUTH[@]}"}
+}
+
+FUNCS=(step_source step_flutter step_pub step_config step_pods step_archive step_export)
+SOURCE_LABEL=${REF:-"local $LOCAL_BRANCH"}
+NAMES=("Get $SOURCE_LABEL" "Flutter" "flutter pub get" "iOS build config" "pod install" "Archive (compile)" "Upload to TestFlight")
+[ "$UPLOAD" = 1 ] || NAMES[6]="Export .ipa"
+# First-run guesses in seconds; replaced by real timings after each run.
+DEFAULTS=(20 15 40 40 90 720 240)
+
+# ---------------------------------------------------------------- progress
+
+EST=()
+for i in "${!FUNCS[@]}"; do
+  saved=$(grep "^${FUNCS[$i]} " "$TIMES" | cut -d' ' -f2)
+  EST[$i]=${saved:-${DEFAULTS[$i]}}
+done
+
+total_est() {
+  local t=0 e
+  for e in "${EST[@]}"; do t=$((t + e)); done
+  TOTAL_EST=$t
+}
+total_est
+
+mmss() { printf '%02d:%02d' $(($1 / 60)) $(($1 % 60)); }
+
+TTY=0
+[ -t 1 ] && TTY=1
+COLS=$( (tput cols 2>/dev/null) || echo 80)
+START=$SECONDS
+CUR_PID=""
+LAST_LOG=""
+FAILED_STEP=""
+
+draw() { # step index, seconds in this step
+  local i=$1 t=$2 done_est=0 left=0 j
+  for ((j = 0; j < i; j++)); do done_est=$((done_est + EST[j])); done
+  local cur=$t cap=$((EST[i] * 95 / 100))
+  [ "$cur" -gt "$cap" ] && cur=$cap
+  local pct=$(((done_est + cur) * 100 / TOTAL_EST))
+  [ "$pct" -gt 99 ] && pct=99
+  for ((j = i + 1; j < ${#EST[@]}; j++)); do left=$((left + EST[j])); done
+  left=$((left + EST[i] - t))
+  local eta="~$(mmss $left) left"
+  [ "$left" -le 0 ] && eta="almost done"
+  local width=24 filled=$((pct * 24 / 100)) bar=""
+  for ((j = 0; j < width; j++)); do
+    if [ "$j" -lt "$filled" ]; then bar+="█"; else bar+="░"; fi
+  done
+  local line
+  line=$(printf ' %s %3d%%  ⏱ %s  %s  ▸ %s (%d/%d) %s' "$bar" "$pct" \
+    "$(mmss $((SECONDS - START)))" "$eta" "${NAMES[$i]}" $((i + 1)) ${#FUNCS[@]} "$(mmss "$t")")
+  printf '\r\033[K%s' "${line:0:$COLS}"
+}
+
+on_interrupt() {
+  [ -n "$CUR_PID" ] && kill "$CUR_PID" 2>/dev/null
+  printf '\n✗ Stopped. Logs: %s\n' "$LOGS"
+  exit 130
+}
+trap on_interrupt INT TERM
+
+ACTUAL=()
+
+# Runs step $1 with the live progress line. Returns its exit code.
+run_step() {
+  local i=$1
+  local fn=${FUNCS[$i]}
+  local log="$LOGS/$((i + 1))-${fn#step_}.log"
+  [ -e "$log" ] && log="$LOGS/$((i + 1))-${fn#step_}-retry.log"
+  LAST_LOG=$log
+  local s=$SECONDS
+  ( set -e; "$fn" ) >"$log" 2>&1 &
+  CUR_PID=$!
+  while kill -0 "$CUR_PID" 2>/dev/null; do
+    [ "$TTY" = 1 ] && draw "$i" $((SECONDS - s))
+    sleep 1
+  done
+  wait "$CUR_PID"
+  local rc=$?
+  CUR_PID=""
+  local took=$((SECONDS - s))
+  [ "$TTY" = 1 ] && printf '\r\033[K'
+  if [ "$rc" -ne 0 ]; then
+    FAILED_STEP=$i
+    printf '✗ %-22s %s  failed\n' "${NAMES[$i]}" "$(mmss $took)"
+    return "$rc"
+  fi
+  printf '✓ %-22s %s\n' "${NAMES[$i]}" "$(mmss $took)"
+  ACTUAL[$i]=$took
+}
+
+# In GitHub Actions: annotations that the run's API shows (read by Team Lead Hub).
+gh_annotate() { [ -n "${GITHUB_ACTIONS:-}" ] && printf '::%s title=%s::%s\n' "$1" "$2" "$3"; return 0; }
+
+fail() {
+  printf '\n'
+  tail -n 40 "$LAST_LOG"
+  # Say why: Xcode's own "error: …" line, with a hint for the usual ones.
+  if [ -z "${FAIL_MSG:-}" ]; then
+    local why
+    why=$(grep -hE '^error: |error: exportArchive' "$LAST_LOG" | tail -1 | sed -E 's/^error: (exportArchive )?//' | cut -c1-250)
+    case "$why" in
+      *"Error Downloading App Information"*)
+        why="No app with bundle ID $BUNDLE_ID in this App Store Connect account (create it under Apps → New App, or pick the right account)" ;;
+      *"timed out"*) why="$why (Apple did not answer in time; try again)" ;;
+    esac
+    FAIL_MSG="${NAMES[$FAILED_STEP]:-build} failed${why:+: $why}"
+  fi
+  gh_annotate error "TestFlight failed" "$FAIL_MSG"
+  printf '\nFull log: %s\n' "$LAST_LOG"
+  osascript -e 'display notification "Build failed" with title "TestFlight" sound name "Basso"' 2>/dev/null
+  exit 1
+}
+
+# Step $1 unless $2 (a check) says it's already done.
+run_or_skip() {
+  if "$2"; then
+    printf '↷ %-22s skipped (nothing changed)\n' "${NAMES[$1]}"
+  else
+    run_step "$1" || fail
+  fi
+}
+
+# ---------------------------------------------------------------- run
+
+# Keep the Mac awake while this runs.
+caffeinate -dimsu -w $$ &
+
+printf 'TestFlight build of %s from %s\n  %s · team %s%s\n  logs: %s\n\n' "$PROJECT" "$SOURCE_LABEL" \
+  "$BUNDLE_ID" "$TEAM_ID" "$([ -n "$ACCOUNT" ] && echo " · account $ACCOUNT ($ASC_KEY_ID)" || echo " · Xcode account")" "$LOGS"
+
+run_step 0 || fail
+PINNED=$FLUTTER_VERSION
+if [ -n "$PINNED" ]; then
+  FLUTTER="$HOME/flutter-versions/$PINNED/bin/flutter"
+  # Installing Flutter the first time takes a few minutes.
+  [ -x "$FLUTTER" ] || { EST[1]=240; total_est; }
+else
+  FLUTTER=$(command -v flutter) || { echo "✗ flutter is not on your PATH"; exit 1; }
+  # Part of the fingerprints, so a Flutter upgrade reruns pub get and pod install.
+  FLUTTER_VERSION=$("$FLUTTER" --version --machine 2>/dev/null |
+    sed -n 's/.*"frameworkVersion": *"\([^"]*\)".*/\1/p')
+fi
+NAMES[1]="Flutter $FLUTTER_VERSION"
+
+PUBSPEC_VERSION=$(grep '^version:' "$SRC/pubspec.yaml" | sed 's/version: *//; s/+.*//')
+if [ -z "$BUILD_NUMBER" ]; then
+  # The build number after the + in pubspec.yaml (version: 1.4.0+12 → 12).
+  BUILD_NUMBER=$(grep '^version:' "$SRC/pubspec.yaml" | sed -n 's/.*+//p' | tr -d '[:space:]')
+  BUILD_NUMBER=${BUILD_NUMBER:-1}
+fi
+if [ -n "$FORCED_VERSION" ]; then
+  BUILD_NAME=$FORCED_VERSION
+else
+  BUILD_NAME=$(pick_version "$PUBSPEC_VERSION")
+fi
+if [ -z "$FORCED_VERSION" ] && [ "$BUILD_NAME" != "$PUBSPEC_VERSION" ]; then
+  printf '  ℹ %s is already on the App Store or closed, building %s\n' "$PUBSPEC_VERSION" "$BUILD_NAME"
+fi
+
+run_step 1 || fail
+run_or_skip 2 pub_up_to_date
+run_step 3 || fail
+run_or_skip 4 pods_up_to_date
+run_step 5 || fail
+
+if ! run_step 6; then
+  # Apple refused the version (released, or its train closed): remember it
+  # and build once more with the next one.
+  if [ "$UPLOAD" = 1 ] && [ -n "$FORCED_VERSION$FORCED_BUILD" ] &&
+    grep -qE "is closed for new build submissions|must contain a higher version|bundle version must be higher|has already been used" "$LAST_LOG"; then
+    # A version or build number was asked for: say why Apple refused it, don't pick another.
+    FAIL_MSG="Apple refused $BUILD_NAME ($BUILD_NUMBER): the version is closed or the build number is already used. Use a higher one."
+    fail
+  elif [ "$UPLOAD" = 1 ] &&
+    grep -qE "is closed for new build submissions|must contain a higher version" "$LAST_LOG"; then
+    echo "$BUILD_NAME" >>"$CLOSED"
+    BUILD_NAME=$(pick_version "$(bump_patch "$BUILD_NAME")")
+    printf '  ℹ Apple closed this version, building again as %s (%s)\n' "$BUILD_NAME" "$BUILD_NUMBER"
+    run_step 3 || fail
+    run_step 5 || fail
+    run_step 6 || fail
+  elif [ "$UPLOAD" = 1 ] &&
+    grep -qE "bundle version must be higher|has already been used" "$LAST_LOG"; then
+    FAIL_MSG="Build number $BUILD_NUMBER of $BUILD_NAME is already on App Store Connect. Raise the number after the + in pubspec.yaml."
+    fail
+  else
+    fail
+  fi
+fi
+
+# Remember how long each step took (averaged with the last run).
+for i in "${!FUNCS[@]}"; do
+  fn=${FUNCS[$i]}
+  [ "$fn" = step_flutter ] && continue # the first install is a one-off
+  [ -n "${ACTUAL[$i]:-}" ] || continue  # skipped this time
+  old=$(grep "^$fn " "$TIMES" | cut -d' ' -f2)
+  new=${ACTUAL[$i]}
+  [ -n "$old" ] && new=$(((old + new) / 2))
+  grep -v "^$fn " "$TIMES" >"$TIMES.tmp"
+  echo "$fn $new" >>"$TIMES.tmp"
+  mv "$TIMES.tmp" "$TIMES"
+done
+
+printf '\n✓ Done in %s — version %s (%s)\n' "$(mmss $((SECONDS - START)))" "$BUILD_NAME" "$BUILD_NUMBER"
+gh_annotate notice "TestFlight build" "$BUILD_NAME ($BUILD_NUMBER)$([ "$UPLOAD" = 1 ] && echo ' uploaded')"
+if [ "$UPLOAD" = 1 ]; then
+  echo "  Uploaded. Apple processes it in ~5-15 minutes, then internal testers get it."
+else
+  echo "  .ipa: $EXPORT_DIR"
+fi
+if [ -z "$FORCED_VERSION" ] && [ "$BUILD_NAME" != "$PUBSPEC_VERSION" ]; then
+  echo "  Tip: set 'version: $BUILD_NAME+…' in pubspec.yaml to match."
+fi
+osascript -e 'display notification "Build finished" with title "TestFlight" sound name "Glass"' 2>/dev/null
+exit 0

@@ -1,94 +1,212 @@
-# tf-account
+# flutter-ship
 
-A tiny CLI to manage **App Store Connect / TestFlight upload accounts** on a build Mac.
+Build a Flutter app and upload it to **TestFlight / App Store** and **Google Play**
+from the terminal — one command per store, run from anywhere inside the project.
+No Xcode, no Android Studio, no Fastlane lanes to write.
 
-Each account is a single `.env` file at
-`~/.config/testflight/accounts/<name>.env`, written in the exact format the
-build/upload script expects:
-
-```env
-ASC_KEY_ID=XXXXXXXXXX
-ASC_ISSUER_ID=00000000-0000-0000-0000-000000000000
-TEAM_ID=XXXXXXXXXX
-ASC_KEY_P8_BASE64=<base64 of your AuthKey_XXXX.p8>
+```bash
+testflight-myapp     # build the iOS app and upload it to TestFlight
+playstore-myapp      # build the Android App Bundle and upload it to Google Play
 ```
 
-The App Store Connect API key (`.p8`) is stored **base64-encoded inside the
-`.env` file** — not as a loose `.p8` file. You only need the `.p8` on disk at
-the moment you add the account.
+It builds your project **exactly as it is on disk** (uncommitted changes
+included), picks the next version/build number automatically, shows a live
+progress bar, and uploads. It is built for a shared "build Mac", so several
+App Store Connect and Google Play accounts can live side by side.
+
+## Contents
+
+| Tool | What it does |
+|------|--------------|
+| `testflight` | Build a Flutter iOS app and upload it to TestFlight / App Store. |
+| `playstore`  | Build a Flutter Android app and upload an AAB to Google Play (or an APK to cloud storage). |
+| `tf-account` | Helper to create/update/delete App Store Connect account files. |
+
+## Requirements
+
+- **macOS** (both scripts use macOS/BSD tools; `testflight` needs Xcode).
+- **Flutter** on your `PATH`.
+- `testflight`: Xcode command-line tools (`xcodebuild`, `pod`), an Apple
+  Developer account.
+- `playstore`: **Fastlane** (`brew install fastlane`), and **rclone**
+  (`brew install rclone`) only if you use `--apk` cloud uploads.
 
 ## Install
 
 ```bash
-git clone <your-repo-url> tf-account
-cd tf-account
+git clone https://github.com/akddah/flutter-ship.git
+cd flutter-ship
 ./install.sh
 ```
 
-By default it installs to `~/.local/bin/tf-account`. To install system-wide:
+This installs `testflight`, `playstore` and `tf-account` into `~/.local/bin`
+(use `PREFIX=/usr/local ./install.sh` for a system-wide install). Make sure the
+install directory is on your `PATH`. Uninstall with `./install.sh --uninstall`.
+
+---
+
+## Apple — TestFlight / App Store
+
+### 1. Add an App Store Connect account
+
+Create an **App Store Connect API key** (App Store Connect → Users and Access →
+Integrations → Keys). You get a Key ID, an Issuer ID, and a one-time
+`AuthKey_XXXX.p8` download.
+
+Then register it as an account with `tf-account` (stores the key base64-encoded,
+so no loose `.p8` is left lying around):
 
 ```bash
-PREFIX=/usr/local ./install.sh   # may require sudo
+tf-account add myapp \
+  --issuer <ISSUER_ID> \
+  --team   <TEAM_ID> \
+  --p8     ~/Downloads/AuthKey_XXXXXXXXXX.p8
+# --key-id is read automatically from the AuthKey_<KEYID>.p8 filename
 ```
 
-Make sure the install directory is on your `PATH` (the installer tells you if
-it is not). Uninstall with `./install.sh --uninstall`.
+This writes `~/.config/testflight/accounts/myapp.env`. You can also write that
+file by hand — see **Account file formats** below.
 
-> Requirements: `bash`, `base64` (both ship with macOS and Linux).
-
-## Usage
+### 2. Create the per-account command
 
 ```bash
-# Add or update an account. Overwrites an existing account of the same name.
-# The KEY_ID is read automatically from an AuthKey_<KEYID>.p8 filename.
-tf-account add <name> --issuer <ISSUER_ID> --team <TEAM_ID> --p8 <path/AuthKey_XXXX.p8>
+testflight --link        # creates a `testflight-<account>` command per account
+testflight --accounts    # list the accounts
+```
 
-# Set the key id explicitly, or pass a base64 value instead of a file:
-tf-account add <name> --key-id <KEY_ID> --issuer <ID> --team <ID> --p8-base64 <BASE64>
+### 3. Upload
 
-tf-account list              # list account names
-tf-account show <name>       # show an account (secrets masked)
-tf-account show <name> --raw # show full values
-tf-account rm <name>         # delete an account (no error if missing)
-tf-account rm --strict <name># delete, but fail if it does not exist
+Run from anywhere inside the Flutter project:
+
+```bash
+testflight-myapp                       # build + upload with that account
+testflight                             # use the account already set in Xcode
+testflight-myapp --no-upload           # build the .ipa only
+testflight-myapp --ref origin/stg      # build a git branch instead of the working tree
+testflight-myapp --version 1.4.0 --build 140      # force exact version / build number
+testflight-myapp --dart-define=API=https://...    # passed to flutter (repeatable)
+testflight-myapp --team ABCDE12345 --bundle com.x.y --country eg   # overrides
+```
+
+**Version handling:** by default the version is the next free patch above
+what is live/closed on the App Store; the build number is the one after the `+`
+in `pubspec.yaml`. If Apple rejects a version (already released or train
+closed), it bumps and retries automatically. After upload, Apple processes the
+build (~5–15 min) and internal testers get it.
+
+---
+
+## Google — Google Play
+
+### 1. Add a Google Play account
+
+Create a **service account** in Google Cloud and grant it access in the Play
+Console (Users and permissions) with *Release apps to testing tracks* /
+*Release to production*. Download its JSON key, then:
+
+```bash
+mkdir -p ~/.config/playstore/accounts
+# PLAY_JSON_BASE64 = the service-account JSON, base64-encoded:
+printf 'PLAY_JSON_BASE64=%s\n' "$(base64 -i ~/Downloads/play-service-account.json | tr -d '\n')" \
+  > ~/.config/playstore/accounts/myapp.env
+chmod 600 ~/.config/playstore/accounts/myapp.env
+```
+
+Then link it:
+
+```bash
+playstore --link         # creates a `playstore-<account>` command per account
+playstore --accounts     # list the accounts
+```
+
+### 2. Signing (upload keystore)
+
+- If the project has `android/key.properties` + keystore, it is used as-is.
+- Otherwise keep the app's upload keystore on this Mac, one per package name:
+
+```bash
+playstore --add-keystore com.example.myapp ~/path/upload-keystore.jks
+# prompts for the key alias and passwords; stored base64 under
+# ~/.config/playstore/keystores/<package>.env
+```
+
+### 3. Upload
+
+```bash
+playstore-myapp                        # build AAB + upload to the production track, rolled out
+playstore-myapp --track internal       # internal | alpha | beta | production
+playstore-myapp --draft                # upload without releasing (review waits for you)
+playstore-myapp --version 1.4.0 --build 140       # force version / version code
+playstore-myapp --no-upload            # build the .aab only
+playstore-myapp --apk                  # build a release APK and upload it to cloud storage (no Play account)
+```
+
+**Version handling:** version name comes from `pubspec.yaml`; the version code
+is one above the highest code across all Play tracks. A code Play already saw is
+bumped and retried automatically.
+
+> **First upload of a brand-new app** must be done once by hand in the Play
+> Console before the API will accept uploads.
+
+#### `--apk` cloud uploads (optional)
+
+`--apk` builds a release APK and pushes it to a cloud folder via rclone (handy
+for sharing a build without a Play account). Configure once in
+`~/.config/playstore/apk.env`:
+
+```bash
+APK_REMOTE=onedrive-myaccount:Applications/auto-upload
+# optional: also post the link to Slack
+SLACK_BOT_TOKEN=xoxb-...
+SLACK_CHANNEL=C0123456789
+```
+
+---
+
+## Account file formats
+
+If you prefer to write the account files yourself instead of using the helpers:
+
+**`~/.config/testflight/accounts/<name>.env`**
+```env
+ASC_KEY_ID=XXXXXXXXXX
+ASC_ISSUER_ID=00000000-0000-0000-0000-000000000000
+TEAM_ID=XXXXXXXXXX
+ASC_KEY_P8_BASE64=<base64 of AuthKey_XXXX.p8>
+# or, instead of the base64 line:
+# ASC_KEY_PATH=$HOME/.appstoreconnect/private_keys/AuthKey_XXXXXXXXXX.p8
+```
+
+**`~/.config/playstore/accounts/<name>.env`**
+```env
+PLAY_JSON_BASE64=<base64 of the service-account JSON key>
+```
+
+**`~/.config/playstore/keystores/<package>.env`**
+```env
+KEYSTORE_BASE64=<base64 of the .jks>
+KEYSTORE_PASSWORD=...
+KEY_ALIAS=...
+KEY_PASSWORD=...
+```
+
+Each file is created `0600` under your home directory. **Never commit these** —
+the `.gitignore` already blocks `*.env` and `*.p8`.
+
+## Built-in help
+
+```bash
+testflight --help
+playstore  --help
 tf-account --help
 ```
 
-### Example
-
-```bash
-tf-account add hopon \
-  --issuer cf81239c-0000-0000-0000-000000000000 \
-  --team   X9L33G82AB \
-  --p8     ~/Downloads/AuthKey_63U9BBHS84.p8
-
-tf-account list
-# hopon
-
-tf-account show hopon
-# ASC_KEY_ID=63U9BB…[masked]
-# ASC_ISSUER_ID=cf8123…[masked]
-# TEAM_ID=X9L33G…[masked]
-# ASC_KEY_P8_BASE64=LS0tLS…[masked]
-```
-
-## Behavior notes
-
-- **Override by default:** `add` overwrites an existing account with the same
-  name (written atomically, so an interrupted run never leaves a half file).
-- **Auto key id:** when `--p8` points at `AuthKey_<KEYID>.p8`, the `KEY_ID` is
-  parsed from the filename; `--key-id` overrides it.
-- **Name rules:** `<name>` must match `[A-Za-z0-9_-]` and be ≤ 50 characters.
-- **Permissions:** the accounts directory is created `0700` and each account
-  file is written `0600`.
-- **Custom location:** set `TESTFLIGHT_ACCOUNTS_DIR` to use a different
-  directory instead of `~/.config/testflight/accounts`.
-
 ## Security
 
-These files contain a private App Store Connect API key. They live under your
-home directory with restrictive permissions and should **never** be committed to
-a repository. This repo ships only the tool, not any account data.
+These tools read private signing keys that live under `~/.config` with
+restrictive permissions. This repository ships only the tools, never any key or
+account data. Keep your `~/.config/testflight` and `~/.config/playstore`
+directories off version control.
 
 ## License
 
