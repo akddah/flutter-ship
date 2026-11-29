@@ -21,6 +21,9 @@ App Store Connect and Google Play accounts can live side by side.
 | `testflight` | Build a Flutter iOS app and upload it to TestFlight / App Store. |
 | `playstore`  | Build a Flutter Android app and upload an AAB to Google Play (or an APK to cloud storage). |
 | `tf-account` | Helper to create/update/delete App Store Connect account files. |
+| `testflight-runner-setup` | Register this Mac as a GitHub Actions self-hosted runner. |
+| `testflight-runner` | Turn the runner on/off so builds triggered from GitHub run here. |
+| `examples/store-builds.yml` | The central GitHub Actions workflow that builds any repo on the runner. |
 
 ## Requirements
 
@@ -162,6 +165,79 @@ SLACK_CHANNEL=C0123456789
 ```
 
 ---
+
+## Run it from GitHub Actions (self-hosted runner)
+
+You don't have to run these commands on your own laptop. Turn one Mac into a
+**GitHub Actions self-hosted runner**, and a workflow can build and upload on
+that Mac — triggered from the GitHub UI (or from an app like Team Lead Hub) with
+no local checkout and nothing to run by hand. Because the runner **is** the Mac
+that already holds the signing keys, the store accounts and the build cache, it
+uploads directly.
+
+The nice part: **your app repos need no workflow file of their own.** One
+central "builds" repo holds a single workflow that takes the target repo as an
+input, checks it out on the Mac, and runs `testflight-<account>` /
+`playstore-<account>` there.
+
+```
+  GitHub (Run workflow ▶)                 Your build Mac (self-hosted runner)
+  repo=owner/app, branch=main,  ───────►  git clone owner/app @ branch
+  platform=ios, account=myapp             testflight-myapp   (build + upload)
+                                          └─ keys & accounts already on the Mac
+```
+
+### 1. Turn the Mac into a runner
+
+The runner registers at the **organization** level with the label `testflight`,
+so every repo's workflow can build on it:
+
+```bash
+# gh must be signed in as an org admin with the admin:org scope:
+#   gh auth refresh -h github.com -s admin:org
+testflight-runner-setup --org <your-org>        # register + install the service
+```
+
+It is installed **not** to start at login (so builds never run unattended).
+Turn it on and off by hand:
+
+```bash
+testflight-runner on        # start taking builds
+testflight-runner status    # on/off, and whether a build is running
+testflight-runner off       # stop (waits for a running build; --force to kill it)
+testflight-runner-setup --remove   # unregister and uninstall
+```
+
+> The default org is `3almya-flutter-team`; override it with `--org` or by
+> exporting `TESTFLIGHT_RUNNER_ORG`.
+
+### 2. Add the central workflow
+
+Create one repo in your org (e.g. `store-builds`) and drop
+[`examples/store-builds.yml`](examples/store-builds.yml) in
+`.github/workflows/`. Add one secret, **`REPOS_TOKEN`** — a token that can read
+your app repos (used to check them out on the Mac). The workflow:
+
+- runs on `runs-on: [self-hosted, macOS, testflight]`, i.e. your Mac;
+- takes inputs `repo`, `branch`, `platform` (`ios` / `android` / `apk`),
+  `account`, `track`, `draft`, `version`, `build_number`;
+- checks out the target app repo into `apps/<repo>` (kept between runs for a warm
+  cache) and runs the matching command:
+  - `ios` → `testflight-<account>`
+  - `android` → `playstore-<account> --track <track> [--draft]`
+  - `apk` → `playstore --apk`
+
+### 3. Trigger a build
+
+- **From GitHub:** Actions tab → *Store builds* → **Run workflow**, fill the
+  inputs (repo, branch, platform, account…).
+- **From the API / an app:** dispatch the workflow with those inputs
+  (Team Lead Hub's *Releases → Upload build* does exactly this). The workflow's
+  `::notice` / `::error` annotations report the version, the build commit, and
+  any failure reason back to the caller.
+
+If the runner is **off**, the build simply waits in GitHub's queue (up to 24h)
+until you run `testflight-runner on`.
 
 ## Account file formats
 

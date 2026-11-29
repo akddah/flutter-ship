@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# Turn the TestFlight build runner on this Mac on and off by hand.
+# It never starts by itself at login: builds requested from the hub wait in
+# GitHub's queue (up to 24 hours) until you run "testflight-runner on".
+#
+#   testflight-runner on        start taking builds
+#   testflight-runner off       stop (waits for a running build unless --force)
+#   testflight-runner status    on or off, and whether a build is running
+
+set -euo pipefail
+
+ORG="${TESTFLIGHT_RUNNER_ORG:-3almya-flutter-team}"
+DIR="$HOME/actions-runner/$ORG"
+PLIST=$(ls "$HOME/Library/LaunchAgents/actions.runner.$ORG."*.plist 2>/dev/null | head -1)
+[ -n "$PLIST" ] || { echo "✗ No runner installed (run testflight-runner-setup)"; exit 1; }
+LABEL=$(basename "$PLIST" .plist)
+DOMAIN="gui/$(id -u)"
+
+# Never at login; and no SessionCreate (codesign needs the login keychain).
+plutil -replace RunAtLoad -bool false "$PLIST"
+plutil -replace SessionCreate -bool false "$PLIST"
+
+running() { launchctl print "$DOMAIN/$LABEL" 2>/dev/null | grep -q "state = running"; }
+building() { pgrep -f "$DIR/bin/Runner.Worker" >/dev/null 2>&1; }
+
+case "${1:-status}" in
+  on)
+    launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1 || launchctl bootstrap "$DOMAIN" "$PLIST"
+    launchctl kickstart "$DOMAIN/$LABEL"
+    sleep 2
+    running && echo "✓ Runner on: builds from the hub run on this Mac" || { echo "✗ Did not start; see $DIR/_diag"; exit 1; }
+    ;;
+  off)
+    if building && [ "${2:-}" != "--force" ]; then
+      echo "A build is running. Waiting for it to finish (Ctrl+C, then 'off --force' to stop it now)…"
+      while building; do sleep 10; done
+    fi
+    launchctl bootout "$DOMAIN/$LABEL" 2>/dev/null || true
+    echo "✓ Runner off: new builds wait in GitHub's queue until you turn it on"
+    ;;
+  status)
+    if running; then
+      building && echo "● on, building now" || echo "● on, waiting for builds"
+    else
+      echo "○ off"
+    fi
+    ;;
+  -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) echo "Usage: testflight-runner on|off|status"; exit 1 ;;
+esac

@@ -8,7 +8,7 @@
 #   ./install.sh --uninstall
 set -euo pipefail
 
-TOOLS=(testflight playstore tf-account)
+TOOLS=(testflight playstore tf-account testflight-runner testflight-runner-setup)
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # Pick an install dir: explicit PREFIX wins, else ~/.local/bin, else /usr/local/bin.

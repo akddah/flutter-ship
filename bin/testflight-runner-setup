@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Installs a GitHub Actions self-hosted runner on this Mac for a whole
+# organization, labelled "testflight", so the repos' testflight.yml workflows
+# build here with the testflight-<account> commands. Runs as a LaunchAgent
+# (starts at login, keeps the login keychain for signing).
+#
+#   testflight-runner-setup                 org 3almya-flutter-team
+#   testflight-runner-setup --org my-org    another org
+#   testflight-runner-setup --remove        unregister and uninstall
+#
+# Needs: gh signed in as an org admin with the admin:org scope
+#   (gh auth refresh -h github.com -s admin:org).
+
+set -euo pipefail
+
+ORG="${TESTFLIGHT_RUNNER_ORG:-3almya-flutter-team}"
+REMOVE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --org) ORG="$2"; shift 2 ;;
+    --remove) REMOVE=1; shift ;;
+    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "Unknown option: $1"; exit 1 ;;
+  esac
+done
+
+DIR="$HOME/actions-runner/$ORG"
+NAME="$(scutil --get LocalHostName 2>/dev/null || hostname -s)-testflight"
+
+if [ "$REMOVE" = 1 ]; then
+  [ -d "$DIR" ] || { echo "Nothing installed in $DIR"; exit 0; }
+  cd "$DIR"
+  ./svc.sh stop || true
+  ./svc.sh uninstall || true
+  TOKEN=$(gh api -X POST "orgs/$ORG/actions/runners/remove-token" -q .token)
+  ./config.sh remove --token "$TOKEN"
+  cd ~ && rm -rf "$DIR"
+  echo "✓ Runner removed"
+  exit 0
+fi
+
+gh auth status -h github.com 2>&1 | grep -q "admin:org" || {
+  echo "✗ gh needs the admin:org scope. Run: gh auth refresh -h github.com -s admin:org"
+  exit 1
+}
+
+if [ ! -x "$DIR/run.sh" ]; then
+  VERSION=$(gh api repos/actions/runner/releases/latest -q .tag_name | sed 's/^v//')
+  ARCH=$([ "$(uname -m)" = arm64 ] && echo arm64 || echo x64)
+  echo "Downloading runner $VERSION ($ARCH)…"
+  mkdir -p "$DIR"
+  curl -fsSL "https://github.com/actions/runner/releases/download/v$VERSION/actions-runner-osx-$ARCH-$VERSION.tar.gz" |
+    tar xz -C "$DIR"
+fi
+
+cd "$DIR"
+if [ ! -f .runner ]; then
+  TOKEN=$(gh api -X POST "orgs/$ORG/actions/runners/registration-token" -q .token)
+  ./config.sh --unattended --replace --url "https://github.com/$ORG" --token "$TOKEN" \
+    --name "$NAME" --labels testflight --work _work
+fi
+
+# The service runs with this shell's PATH (flutter, pod, testflight-*).
+export PATH="$HOME/.local/bin:$PATH"
+./env.sh >/dev/null
+./svc.sh install >/dev/null 2>&1 || true
+# svc.sh sets SessionCreate, which gives the runner its own security session
+# without the unlocked login keychain: codesign then fails (errSecInternalComponent).
+PLIST="$HOME/Library/LaunchAgents/actions.runner.$ORG.$NAME.plist"
+[ -f "$PLIST" ] && { ./svc.sh stop >/dev/null 2>&1 || true; plutil -replace SessionCreate -bool false "$PLIST"; plutil -replace RunAtLoad -bool false "$PLIST"; }
+./svc.sh start
+./svc.sh status | tail -3
+echo
+echo "✓ Runner \"$NAME\" is set up for github.com/$ORG (labels: self-hosted, macOS, testflight)"
+echo "  It does not start at login: turn it on and off with testflight-runner on|off. Logs: $DIR/_diag"

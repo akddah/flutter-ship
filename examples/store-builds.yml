@@ -1,0 +1,141 @@
+# Builds any app repo of the organization on the team's Mac (a self-hosted runner
+# labelled "testflight") and uploads it: iOS to TestFlight with `testflight-<account>`,
+# Android to Google Play with `playstore-<account>`, both installed on the Mac.
+# Started from Team Lead Hub (Releases → Upload build), or by hand from the Actions
+# tab. The app repos need no file of their own.
+name: Store builds
+
+run-name: ${{ inputs.platform == 'android' && 'Google Play' || (inputs.platform == 'apk' && 'APK' || 'TestFlight') }} ${{ inputs.repo }}@${{ inputs.branch }} · ${{ inputs.request_key || github.actor }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: App repo (owner/name), in this organization
+        required: true
+      branch:
+        description: Branch of the app repo to build
+        required: true
+        default: main
+      platform:
+        description: ios (TestFlight), android (Google Play) or apk (release APK to OneDrive)
+        required: false
+        default: ios
+      track:
+        description: Google Play track (internal, alpha, beta, production); Android only
+        required: false
+        default: production
+      draft:
+        description: Google Play only — "true" uploads a draft release (sent for review by hand)
+        required: false
+        default: ""
+      account:
+        description: Store account (a .env file in ~/.config/testflight/accounts or ~/.config/playstore/accounts on the Mac) (an .env file in ~/.config/testflight/accounts on the Mac)
+        required: true
+        default: alalmiya
+      version:
+        description: Version to build (like 1.4.0); empty picks the next free one
+        required: false
+        default: ""
+      build_number:
+        description: Build number; empty uses pubspec.yaml (iOS) or the next Play version code (Android)
+        required: false
+        default: ""
+      request_key:
+        description: Set by Team Lead Hub to find this run; leave empty
+        required: false
+        default: ""
+
+# One build per app at a time; a newer request for the same app waits for the running one.
+concurrency:
+  group: build-${{ inputs.platform }}-${{ inputs.repo }}
+  cancel-in-progress: false
+
+jobs:
+  upload:
+    runs-on: [self-hosted, macOS, testflight]
+    timeout-minutes: 90
+    steps:
+      - name: Check the request
+        env:
+          REPO: ${{ inputs.repo }}
+          BRANCH: ${{ inputs.branch }}
+          PLATFORM: ${{ inputs.platform }}
+          TRACK: ${{ inputs.track }}
+          ACCOUNT: ${{ inputs.account }}
+          VERSION: ${{ inputs.version }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          fail() { echo "::error title=TestFlight failed::$1"; exit 1; }
+          [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || fail "Bad repo: $REPO"
+          [ "${REPO%%/*}" = "$OWNER" ] || fail "Only $OWNER repos are built here, not $REPO"
+          [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] || fail "Bad branch: $BRANCH"
+          [[ "$ACCOUNT" =~ ^[A-Za-z0-9_-]+$ ]] || fail "Bad account name: $ACCOUNT"
+          [ -z "$VERSION" ] || [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "Bad version: $VERSION"
+          [ -z "$BUILD_NUMBER" ] || [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || fail "Bad build number: $BUILD_NUMBER"
+          case "$PLATFORM" in
+            ios) TOOL=testflight ;;
+            android) TOOL=playstore
+              [[ "$TRACK" =~ ^(internal|alpha|beta|production)$ ]] || fail "Bad track: $TRACK" ;;
+            apk) TOOL=playstore ;;
+            *) fail "Bad platform: $PLATFORM" ;;
+          esac
+          export PATH="$HOME/.local/bin:$PATH"
+          if [ "$PLATFORM" = apk ]; then
+            command -v playstore >/dev/null || fail "playstore is not installed on the build Mac"
+          else
+            command -v "$TOOL-$ACCOUNT" >/dev/null || fail "No $PLATFORM account $ACCOUNT on the build Mac"
+          fi
+
+      # Each app in its own folder (named after the repo), kept between builds so its build
+      # cache survives. Plain git instead of actions/checkout: repos with a broken submodule
+      # entry make actions/checkout fail; submodules are not fetched. The token is never stored.
+      - name: Get the app
+        env:
+          REPO: ${{ inputs.repo }}
+          BRANCH: ${{ inputs.branch }}
+          TOKEN: ${{ secrets.REPOS_TOKEN }}
+        run: |
+          fail() { echo "::error title=TestFlight failed::$1"; exit 1; }
+          [ -n "$TOKEN" ] || fail "The REPOS_TOKEN secret is missing in ${GITHUB_REPOSITORY}"
+          AUTH=$(printf 'x-access-token:%s' "$TOKEN" | base64 | tr -d '\n')
+          echo "::add-mask::$AUTH"
+          DIR="apps/$REPO"
+          if [ ! -d "$DIR/.git" ]; then
+            rm -rf "$DIR" && mkdir -p "$DIR"
+            git -C "$DIR" init -q
+            git -C "$DIR" remote add origin "https://github.com/$REPO.git"
+          fi
+          git -C "$DIR" -c http.extraHeader="Authorization: Basic $AUTH" \
+            fetch -q --depth 1 --no-recurse-submodules origin "+refs/heads/$BRANCH:refs/remotes/origin/$BRANCH" ||
+            fail "Could not get $REPO at branch $BRANCH (missing branch, or REPOS_TOKEN cannot read the repo)"
+          git -C "$DIR" checkout -q --force -B "$BRANCH" "origin/$BRANCH"
+          git -C "$DIR" clean -ffdq
+          git -C "$DIR" log -1 --oneline
+          # The hub reads this notice to show which commit the build came from.
+          SUBJECT=$(git -C "$DIR" log -1 --format=%s | sed 's/%/%25/g')
+          echo "::notice title=Build commit::$(git -C "$DIR" rev-parse HEAD) $SUBJECT"
+
+      - name: Build and upload
+        working-directory: apps/${{ inputs.repo }}
+        env:
+          PLATFORM: ${{ inputs.platform }}
+          TRACK: ${{ inputs.track }}
+          DRAFT: ${{ inputs.draft }}
+          ACCOUNT: ${{ inputs.account }}
+          VERSION: ${{ inputs.version }}
+          BUILD_NUMBER: ${{ inputs.build_number }}
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          args=()
+          [ -n "$VERSION" ] && args+=(--version "$VERSION")
+          [ -n "$BUILD_NUMBER" ] && args+=(--build "$BUILD_NUMBER")
+          if [ "$PLATFORM" = apk ]; then
+            playstore --apk "${args[@]}"
+          elif [ "$PLATFORM" = android ]; then
+            [ "$DRAFT" = true ] && args+=(--draft)
+            playstore-"$ACCOUNT" --track "$TRACK" "${args[@]}"
+          else
+            testflight-"$ACCOUNT" "${args[@]}"
+          fi
