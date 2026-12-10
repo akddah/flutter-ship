@@ -4,31 +4,40 @@
 # project has none (keystores are usually git-ignored), with the app's keystore
 # kept on this Mac. Run it from anywhere inside the project.
 #
-#   playstore-<account>                    build and upload (track: production, rolled out)
+#   playstore                              build and upload (track: production, rolled out)
 #   ... --track internal|alpha|beta|production
 #   ... --draft                            upload without releasing (production review waits for you)
 #   ... --version 1.4.0 --build 140        exactly this version / version code
 #   ... --dart-define=KEY=VALUE   passed to flutter (repeatable; also
 #       --dart-define-from-file=env.json)
 #   ... --no-upload                        build the .aab only
-#   playstore --apk                        a release APK uploaded to OneDrive (no Play account),
+#   playstore --apk                        a release APK uploaded to OneDrive,
 #                                          as $APK_REMOTE/<project>.apk (replaces the last one)
-#   playstore --accounts                   list the accounts
-#   playstore --link                       make a playstore-<account> command per account
+#   playstore --drive <folder-id>          a release APK uploaded to that Google Drive folder
+#                                          as <project>.apk (replaces the last one), with the
+#                                          service account (share the folder with its email first)
+#   playstore --accounts                   list extra accounts (rarely needed)
+#   playstore --link                       make a playstore-<account> command per extra account
 #
-# Accounts: one file per Google Play developer account in
-# ~/.config/playstore/accounts/<account>.env, then run "playstore --link":
+# One Google service account uploads everything (any Play developer account that
+# invited its email, and Drive): ~/.config/playstore/google.env
 #   PLAY_JSON_BASE64=...    the service account's JSON key, base64 (base64 -i key.json | pbcopy)
-# The service account needs "Release apps to testing tracks" / "Release to
-# production" for the app in Play Console (Users and permissions).
+# Invite its email in each Play Console (Users and permissions) with "Release apps to
+# testing tracks" / "Release to production". playstore-<anything> works too and uses the
+# same key, unless ~/.config/playstore/accounts/<anything>.env exists (another key).
 #
 # APK uploads (--apk) go through rclone to the folder in ~/.config/playstore/apk.env:
-#   APK_REMOTE=onedrive-alalmiya:Applications/auto-upload
-# (rclone config create onedrive-alalmiya onedrive drive_type=business), and the
+#   APK_REMOTE=onedrive:Applications/auto-upload
+# (rclone config create onedrive onedrive drive_type=business, signed in as the company's
+# Microsoft account: OneDrive does not take Google's service account), and the
 # share link is printed (and shown in Team Lead Hub). One file per project: a new
 # build replaces it, so its link stays the same. With SLACK_BOT_TOKEN and
 # SLACK_CHANNEL in the same file, the APK link is posted to Slack too (the bot
 # needs chat:write and to be in the channel).
+#
+# Drive uploads (--drive) use rclone with the same key (google.env). The service account's email needs edit access to the folder, and Google Drive API
+# enabled in its Google Cloud project. A service account has no storage of its own:
+# the folder must be in a Shared Drive (Google refuses uploads to someone's My Drive).
 #
 # Keystores on this Mac, one file per app (package name), for repos without one:
 #   ~/.config/playstore/keystores/<package>.env
@@ -39,6 +48,9 @@
 # - Kotlin, Android Gradle Plugin and Gradle below the minimum the Flutter on
 #   this Mac accepts are raised to that minimum in the build copy only (read
 #   from Flutter's DependencyVersionChecker.kt), so older projects still build.
+#   Old android {} / kotlinOptions DSL in .kts scripts is allowed (AGP 9 makes it
+#   an error), half-downloaded Gradle zips are removed, and a complete Gradle on
+#   this Mac is used when the wrapper's isn't (all in the build copy only).
 # - Package name is read from android/app/build.gradle(.kts) (applicationId).
 # - Version: pubspec.yaml's unless --version. Version code: one above the
 #   highest code on any Play track (asked from Play), unless --build. A
@@ -51,6 +63,8 @@ set -uo pipefail
 
 HELP_LINES='2,45p'
 ACCOUNTS_DIR="$HOME/.config/playstore/accounts"
+# The one Google service account for every Google upload (all Play developer accounts and Drive).
+GOOGLE_ENV="$HOME/.config/playstore/google.env"
 KEYSTORES_DIR="$HOME/.config/playstore/keystores"
 # The last version code uploaded per package, since Play does not list codes used by drafts.
 CODES_DIR="$HOME/.config/playstore/version-codes"
@@ -58,11 +72,27 @@ SELF=$(readlink "$0" 2>/dev/null || echo "$0")
 SELF_DIR=$(cd "$(dirname "$0")" && pwd)
 CMD=$(basename "$0")
 
+# macOS notification; the body starts with the GitHub repo name, e.g. "Joya · Build finished".
+notify() { # notify <app> <message> [sound]
+  local dir="${REPO:-$PWD}" name
+  name=$(git -C "$dir" remote get-url origin 2>/dev/null | sed -E 's#.*[/:]##; s#\.git$##')
+  [ -n "$name" ] || name=$(basename "$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || echo "$dir")")
+  osascript - "$1" "$name · $2" "${3:-}" >/dev/null 2>&1 <<'OSA'
+on run argv
+  if item 3 of argv is "" then
+    display notification (item 2 of argv) with title (item 1 of argv)
+  else
+    display notification (item 2 of argv) with title (item 1 of argv) sound name (item 3 of argv)
+  end if
+end run
+OSA
+}
+
 gh_annotate() { [ -n "${GITHUB_ACTIONS:-}" ] && printf '::%s title=%s::%s\n' "$1" "$2" "$3"; return 0; }
 die() {
   echo "✗ $1"
   gh_annotate error "Play failed" "$1"
-  osascript -e 'display notification "Build failed" with title "Google Play" sound name "Basso"' 2>/dev/null
+  notify "Google Play" "Build failed" "Basso"
   exit 1
 }
 
@@ -100,6 +130,7 @@ TRACK=production
 STATUS=completed
 UPLOAD=1
 APK=0
+DRIVE_FOLDER=""
 FORCED_VERSION=""
 FORCED_BUILD=""
 DART_ARGS=()
@@ -124,6 +155,14 @@ while [ $# -gt 0 ]; do
       DART_ARGS+=("$1=$val"); shift 2 ;;
     --no-upload) UPLOAD=0; shift ;;
     --apk) APK=1; shift ;;
+    --drive)
+      [ -n "${2:-}" ] || { echo "✗ --drive needs the folder id (from the folder's link: .../folders/<id>)"; exit 1; }
+      [[ "$2" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "✗ --drive: not a folder id: $2"; exit 1; }
+      APK=1; DRIVE_FOLDER=$2; shift 2 ;;
+    --drive=*)
+      DRIVE_FOLDER=${1#*=}
+      [[ "$DRIVE_FOLDER" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "✗ --drive: not a folder id: $DRIVE_FOLDER"; exit 1; }
+      APK=1; shift ;;
     --accounts) list_accounts; exit 0 ;;
     --link) link_accounts; exit 0 ;;
     --add-keystore) add_keystore "${2:-}" "${3:-}"; exit $? ;;
@@ -138,6 +177,23 @@ case "$TRACK" in internal|alpha|beta|production) ;; *) die "Unknown track: $TRAC
 
 # ---------------------------------------------------------------- account
 KEY_JSON=""
+# Writes the Google service account key to a temp file (KEY_JSON): the account's own file
+# when playstore-<account> has one, otherwise google.env.
+load_google_key() {
+  local file="$GOOGLE_ENV"
+  [ -n "$ACCOUNT" ] && [ -f "$ACCOUNTS_DIR/$ACCOUNT.env" ] && file="$ACCOUNTS_DIR/$ACCOUNT.env"
+  [ -f "$file" ] || die "No Google key: put PLAY_JSON_BASE64 in $GOOGLE_ENV"
+  PLAY_JSON_BASE64=""
+  # shellcheck disable=SC1090
+  . "$file"
+  [ -n "$PLAY_JSON_BASE64" ] || die "PLAY_JSON_BASE64 is missing in $file"
+  # mktemp creates the file only readable by you; the key is written into it.
+  KEY_JSON=$(mktemp "${TMPDIR:-/tmp}/playstore-key.XXXXXX")
+  printf '%s' "$PLAY_JSON_BASE64" | tr -d '[:space:]' | base64 --decode >"$KEY_JSON" 2>/dev/null ||
+    die "PLAY_JSON_BASE64 in $file is not valid base64"
+  grep -q '"private_key"' "$KEY_JSON" || die "PLAY_JSON_BASE64 in $file is not a service account JSON key"
+  GOOGLE_EMAIL=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("client_email",""))' "$KEY_JSON")
+}
 # The Play key and a keystore written from this Mac's copy never stay on disk.
 cleanup() {
   [ -n "$KEY_JSON" ] && rm -f "$KEY_JSON"
@@ -147,23 +203,19 @@ cleanup() {
 }
 trap cleanup EXIT
 APK_REMOTE=""
-if [ "$APK" = 1 ] && [ "$UPLOAD" = 1 ]; then
+if [ -n "$DRIVE_FOLDER" ] && [ "$UPLOAD" = 1 ]; then
+  command -v rclone >/dev/null || die "rclone is not installed (brew install rclone)"
+  load_google_key
+  DRIVE_EMAIL=$GOOGLE_EMAIL
+  # An rclone remote on the fly: no rclone config needed. Shared Drives are supported.
+  APK_REMOTE=":drive,scope=drive,service_account_file=$KEY_JSON,root_folder_id=$DRIVE_FOLDER:"
+elif [ "$APK" = 1 ] && [ "$UPLOAD" = 1 ]; then
   [ -f "$HOME/.config/playstore/apk.env" ] && . "$HOME/.config/playstore/apk.env"
   [ -n "$APK_REMOTE" ] || die "APK_REMOTE is not set in ~/.config/playstore/apk.env"
   command -v rclone >/dev/null || die "rclone is not installed (brew install rclone)"
 elif [ "$UPLOAD" = 1 ]; then
-  [ -n "$ACCOUNT" ] || die "Run it as playstore-<account> (see playstore --accounts), or add --no-upload"
-  ENV_FILE="$ACCOUNTS_DIR/$ACCOUNT.env"
-  [ -f "$ENV_FILE" ] || die "No account file $ENV_FILE (then run playstore --link)"
-  PLAY_JSON_BASE64=""
-  # shellcheck disable=SC1090
-  . "$ENV_FILE"
-  [ -n "$PLAY_JSON_BASE64" ] || die "PLAY_JSON_BASE64 is missing in $ENV_FILE"
-  # mktemp creates the file only readable by you; the key is written into it.
-  KEY_JSON=$(mktemp "${TMPDIR:-/tmp}/playstore-key.XXXXXX")
-  printf '%s' "$PLAY_JSON_BASE64" | tr -d '[:space:]' | base64 --decode >"$KEY_JSON" 2>/dev/null ||
-    die "PLAY_JSON_BASE64 in $ENV_FILE is not valid base64"
-  grep -q '"private_key"' "$KEY_JSON" || die "PLAY_JSON_BASE64 in $ENV_FILE is not a service account JSON key"
+  load_google_key
+  echo "Google service account: $GOOGLE_EMAIL"
   command -v fastlane >/dev/null || die "fastlane is not installed (brew install fastlane)"
 fi
 
@@ -348,7 +400,57 @@ android_toolchain() {
     sed -i '' -E "s/gradle-$cur-(all|bin)\.zip/gradle-$min-\1.zip/" "$wrapper"
     echo "Gradle $cur → $min"
   fi
+  legacy_dsl
+  local_gradle
   return 0
+}
+
+# AGP 9 marks the old android {} / kotlinOptions DSL of older Kotlin build scripts as
+# errors ("… is deprecated"), though it still works with the android.newDsl=false and
+# android.builtInKotlin=false flags Flutter adds. Let the build copy's scripts compile it.
+legacy_dsl() {
+  local f
+  for f in "$SRC/android/build.gradle.kts" "$SRC/android/app/build.gradle.kts"; do
+    [ -f "$f" ] || continue
+    grep -q 'DEPRECATION_ERROR' "$f" && continue
+    { echo '@file:Suppress("DEPRECATION", "DEPRECATION_ERROR")'; cat "$f"; } >"$f.tmp" && mv "$f.tmp" "$f"
+    echo "Old Android DSL allowed in ${f#"$SRC/"} (build copy)"
+  done
+}
+
+# A Gradle download that stopped half-way (no .ok marker) breaks every later build
+# with "zip END header not found": remove it, unless a build is downloading it now.
+# Then, when the wrapper's Gradle isn't complete on this Mac, use the lowest complete
+# one of the same major version that isn't older, instead of downloading.
+local_gradle() {
+  local dists="$HOME/.gradle/wrapper/dists" wrapper="$SRC/android/gradle/wrapper/gradle-wrapper.properties"
+  local d name cur best='' bestkind='' v kind
+  for d in "$dists"/gradle-*/*/; do
+    [ -d "$d" ] || continue
+    ls "$d" | grep -q '\.ok$' && continue
+    lsof +D "$d" >/dev/null 2>&1 && continue
+    name=$(basename "$(dirname "$d")")
+    rm -rf "$d" && echo "Removed an incomplete Gradle download: $name"
+  done
+
+  cur=$(grep -oE 'gradle-[0-9.]+-(all|bin)\.zip' "$wrapper" 2>/dev/null | grep -oE '[0-9][0-9.]*[0-9]' | head -1)
+  [ -n "$cur" ] || return 0
+  kind=$(grep -oE 'gradle-[0-9.]+-(all|bin)\.zip' "$wrapper" | head -1 | grep -oE '(all|bin)')
+  ls "$dists"/gradle-"$cur-$kind"/*/*.ok >/dev/null 2>&1 && { echo "Gradle $cur ($kind) is on this Mac"; return 0; }
+  for d in "$dists"/gradle-*/*/*.ok; do
+    [ -f "$d" ] || continue
+    name=$(basename "$(dirname "$(dirname "$d")")")   # gradle-9.3.1-all
+    v=$(echo "$name" | sed -E 's/^gradle-([0-9.]+)-(all|bin)$/\1/'); kind=${name##*-}
+    [ "${v%%.*}" = "${cur%%.*}" ] || continue
+    ver_lt "$v" "$cur" && continue
+    if [ -z "$best" ] || ver_lt "$v" "$best"; then best=$v; bestkind=$kind; fi
+  done
+  if [ -n "$best" ]; then
+    sed -i '' -E "s#^distributionUrl=.*#distributionUrl=https\\\\://services.gradle.org/distributions/gradle-$best-$bestkind.zip#" "$wrapper"
+    echo "Gradle $cur-$kind isn't on this Mac: using $best-$bestkind from it"
+  else
+    echo "Gradle $cur will be downloaded"
+  fi
 }
 
 # Highest version code on any track, from Play.
@@ -364,17 +466,33 @@ play_max_code() {
 
 pub_get() { cd "$SRC" && "$FLUTTER" pub get; }
 build_aab() {
-  cd "$SRC" && "$FLUTTER" build appbundle --release --no-pub --build-name "$BUILD_NAME" --build-number "$BUILD_NUMBER" ${DART_ARGS[@]+"${DART_ARGS[@]}"}
+  cd "$SRC" && "$FLUTTER" build appbundle --release --build-name "$BUILD_NAME" --build-number "$BUILD_NUMBER" ${DART_ARGS[@]+"${DART_ARGS[@]}"}
 }
 build_apk() {
-  cd "$SRC" && "$FLUTTER" build apk --release --no-pub --build-name "$BUILD_NAME" --build-number "$BUILD_NUMBER" ${DART_ARGS[@]+"${DART_ARGS[@]}"}
+  cd "$SRC" && "$FLUTTER" build apk --release --build-name "$BUILD_NAME" --build-number "$BUILD_NUMBER" ${DART_ARGS[@]+"${DART_ARGS[@]}"}
 }
 APK_NAME=""
 APK_URL=""
 upload_apk() {
+  [ -n "$DRIVE_FOLDER" ] && { upload_drive; return; }
   local dest="$APK_REMOTE/$APK_NAME"
   rclone copyto "$SRC/build/app/outputs/flutter-apk/app-release.apk" "$dest" &&
     APK_URL=$(rclone link "$dest" 2>/dev/null | tail -1) && echo "$APK_URL" >"$STATE/last-apk-url"
+}
+# Google Drive: replaces <project>.apk in the folder; the link is the file's own Drive page
+# (its sharing is not changed: who can open it is decided by the folder).
+upload_drive() {
+  echo "  service account: $DRIVE_EMAIL"
+  rclone copyto "$SRC/build/app/outputs/flutter-apk/app-release.apk" "$APK_REMOTE$APK_NAME" || {
+    echo "  ✗ Drive refused the upload. Check that $DRIVE_EMAIL can edit folder $DRIVE_FOLDER,"
+    echo "    that the folder is in a Shared Drive, and that Google Drive API is enabled."
+    return 1
+  }
+  local id
+  id=$(rclone lsjson "$APK_REMOTE" --files-only 2>/dev/null |
+    python3 -c 'import json,sys; n=sys.argv[1]; print(next((f["ID"] for f in json.load(sys.stdin) if f["Name"]==n), ""))' "$APK_NAME")
+  APK_URL=${id:+https://drive.google.com/file/d/$id/view}
+  echo "${APK_URL:-}" >"$STATE/last-apk-url"
 }
 # Slack: "<project> <version> (<build>)" with the folder and APK links. Never fails the build.
 post_to_slack() {
@@ -434,15 +552,23 @@ if [ "$APK" = 1 ]; then
   fi
   printf '\n✓ Done in %ss — version %s (%s)\n' $((SECONDS - START)) "$BUILD_NAME" "$BUILD_NUMBER"
   if [ "$UPLOAD" = 1 ]; then
-    echo "  $APK_REMOTE/$APK_NAME"
+    if [ -n "$DRIVE_FOLDER" ]; then
+      echo "  Google Drive folder $DRIVE_FOLDER / $APK_NAME"
+    else
+      echo "  $APK_REMOTE/$APK_NAME"
+    fi
     [ -n "$APK_URL" ] && echo "  $APK_URL"
     gh_annotate notice "APK build" "$BUILD_NAME ($BUILD_NUMBER) uploaded ${APK_URL:-$APK_NAME}"
     [ "$DEBUG_SIGNING" = 1 ] && gh_annotate warning "APK signing" "Signed with the debug key: the app has no upload keystore yet"
-    post_to_slack
+    [ -z "$DRIVE_FOLDER" ] && post_to_slack
   else
     echo "  .apk: $SRC/build/app/outputs/flutter-apk/app-release.apk"
   fi
-  osascript -e 'display notification "APK ready" with title "Android APK"' 2>/dev/null
+  if [ -n "$DRIVE_FOLDER" ] && [ "$UPLOAD" = 1 ]; then
+    notify "Google Drive" "APK uploaded"
+  else
+    notify "Android APK" "APK ready"
+  fi
   exit 0
 fi
 step 5 "Build app bundle" build_aab
@@ -466,5 +592,5 @@ gh_annotate notice "Play build" "$BUILD_NAME ($BUILD_NUMBER)$([ "$UPLOAD" = 1 ] 
 if [ "$UPLOAD" = 0 ]; then
   echo "  .aab: $SRC/build/app/outputs/bundle/release/app-release.aab"
 fi
-osascript -e 'display notification "Upload done" with title "Google Play"' 2>/dev/null
+notify "Google Play" "Upload done"
 exit 0

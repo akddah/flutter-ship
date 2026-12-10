@@ -14,6 +14,8 @@ included), picks the next version/build number automatically, shows a live
 progress bar, and uploads. It is built for a shared "build Mac", so several
 App Store Connect and Google Play accounts can live side by side.
 
+> **Moving the build to a new Mac?** Follow [NEW-MAC.md](NEW-MAC.md) step by step.
+
 ## Contents
 
 | Tool | What it does |
@@ -32,7 +34,7 @@ App Store Connect and Google Play accounts can live side by side.
 - `testflight`: Xcode command-line tools (`xcodebuild`, `pod`), an Apple
   Developer account.
 - `playstore`: **Fastlane** (`brew install fastlane`), and **rclone**
-  (`brew install rclone`) only if you use `--apk` cloud uploads.
+  (`brew install rclone`) only if you use `--apk` or `--drive` uploads.
 
 ## Install
 
@@ -101,26 +103,27 @@ build (~5–15 min) and internal testers get it.
 
 ## Google — Google Play
 
-### 1. Add a Google Play account
+### 1. Add the Google key (one for everything)
 
-Create a **service account** in Google Cloud and grant it access in the Play
-Console (Users and permissions) with *Release apps to testing tracks* /
-*Release to production*. Download its JSON key, then:
+One Google Cloud **service account** uploads everything: every Google Play
+developer account that invited its email, and Google Drive. Create it, download
+its JSON key, then:
 
 ```bash
-mkdir -p ~/.config/playstore/accounts
+mkdir -p ~/.config/playstore
 # PLAY_JSON_BASE64 = the service-account JSON, base64-encoded:
 printf 'PLAY_JSON_BASE64=%s\n' "$(base64 -i ~/Downloads/play-service-account.json | tr -d '\n')" \
-  > ~/.config/playstore/accounts/myapp.env
-chmod 600 ~/.config/playstore/accounts/myapp.env
+  > ~/.config/playstore/google.env
+chmod 600 ~/.config/playstore/google.env
 ```
 
-Then link it:
+In each Play Console (Users and permissions), invite the service account's email
+with *Release apps to testing tracks* / *Release to production*.
 
-```bash
-playstore --link         # creates a `playstore-<account>` command per account
-playstore --accounts     # list the accounts
-```
+`playstore` then works on its own; `playstore-<anything>` works too and uses the
+same key, unless `~/.config/playstore/accounts/<anything>.env` exists (a
+different key for that account, rarely needed; `playstore --link` makes the
+commands).
 
 ### 2. Signing (upload keystore)
 
@@ -136,13 +139,20 @@ playstore --add-keystore com.example.myapp ~/path/upload-keystore.jks
 ### 3. Upload
 
 ```bash
-playstore-myapp                        # build AAB + upload to the production track, rolled out
-playstore-myapp --track internal       # internal | alpha | beta | production
-playstore-myapp --draft                # upload without releasing (review waits for you)
-playstore-myapp --version 1.4.0 --build 140       # force version / version code
-playstore-myapp --no-upload            # build the .aab only
-playstore-myapp --apk                  # build a release APK and upload it to cloud storage (no Play account)
+playstore                              # build AAB + upload to the production track, rolled out
+playstore --track internal             # internal | alpha | beta | production
+playstore --draft                      # upload without releasing (review waits for you)
+playstore --version 1.4.0 --build 140  # force version / version code
+playstore --dart-define=mode=dev       # passed to flutter (repeatable)
+playstore --no-upload                  # build the .aab only
+playstore --apk                        # a release APK uploaded to OneDrive (see below)
+playstore --drive <folder-id>          # a release APK uploaded to a Google Drive folder
 ```
+
+> **"Only releases with status draft may be created on draft app"**: the app
+> was never published on Google Play. Upload with `--draft`, finish the app's
+> setup in Play Console and send that release for review by hand; normal
+> uploads work after the first publish.
 
 **Version handling:** version name comes from `pubspec.yaml`; the version code
 is one above the highest code across all Play tracks. A code Play already saw is
@@ -158,11 +168,43 @@ for sharing a build without a Play account). Configure once in
 `~/.config/playstore/apk.env`:
 
 ```bash
-APK_REMOTE=onedrive-myaccount:Applications/auto-upload
+APK_REMOTE=onedrive:Applications/auto-upload
 # optional: also post the link to Slack
 SLACK_BOT_TOKEN=xoxb-...
 SLACK_CHANNEL=C0123456789
 ```
+
+The `onedrive` remote is made once with
+`rclone config create onedrive onedrive drive_type=business`, signed in as the
+company's Microsoft account (OneDrive does not take Google's service account).
+The file is `<project>.apk`; a new build replaces it, so its link stays the same.
+
+#### `--drive <folder-id>` (optional)
+
+Uploads `<project>.apk` to a Google Drive folder with the same key
+(`google.env`), through rclone. Before the first upload:
+
+- the folder must be in a **Shared Drive** (a service account has no storage of
+  its own, so Google refuses uploads to someone's My Drive);
+- give the service account's email edit access to the folder;
+- enable the **Google Drive API** in the service account's Google Cloud project.
+
+The folder ID is the last part of the folder's URL
+(`drive.google.com/drive/folders/<folder-id>`). The share link is printed.
+
+#### Older projects and new Flutter versions
+
+A new Flutter refuses projects pinned to an older Kotlin / Android Gradle Plugin /
+Gradle. In the build copy only (the repo is never changed), `playstore`:
+
+- raises them to the minimum the installed Flutter accepts (read from Flutter's
+  `DependencyVersionChecker.kt`);
+- allows the old `android {}` / `kotlinOptions` DSL of `.kts` build scripts, which
+  AGP 9 reports as errors, by adding `@file:Suppress("DEPRECATION", "DEPRECATION_ERROR")`;
+- removes Gradle downloads that stopped half-way (`zip END header not found`);
+- uses a complete Gradle already on the Mac when the wrapper's isn't there.
+
+Builds also post a macOS notification whose text starts with the repo's name.
 
 ---
 
@@ -220,7 +262,8 @@ your app repos (used to check them out on the Mac). The workflow:
 
 - runs on `runs-on: [self-hosted, macOS, testflight]`, i.e. your Mac;
 - takes inputs `repo`, `branch`, `platform` (`ios` / `android` / `apk`),
-  `account`, `track`, `draft`, `version`, `build_number`;
+  `account`, `track`, `draft`, `version`, `build_number`, `dart_defines`
+  (one `KEY=VALUE` per line; only the keys are logged);
 - checks out the target app repo into `apps/<repo>` (kept between runs for a warm
   cache) and runs the matching command:
   - `ios` → `testflight-<account>`
@@ -253,7 +296,7 @@ ASC_KEY_P8_BASE64=<base64 of AuthKey_XXXX.p8>
 # ASC_KEY_PATH=$HOME/.appstoreconnect/private_keys/AuthKey_XXXXXXXXXX.p8
 ```
 
-**`~/.config/playstore/accounts/<name>.env`**
+**`~/.config/playstore/google.env`** (and, rarely, `~/.config/playstore/accounts/<name>.env`)
 ```env
 PLAY_JSON_BASE64=<base64 of the service-account JSON key>
 ```

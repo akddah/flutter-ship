@@ -41,6 +41,10 @@ on:
         description: Build number; empty uses pubspec.yaml (iOS) or the next Play version code (Android)
         required: false
         default: ""
+      dart_defines:
+        description: Flutter --dart-define values, one KEY=VALUE per line
+        required: false
+        default: ""
       request_key:
         description: Set by Team Lead Hub to find this run; leave empty
         required: false
@@ -65,6 +69,7 @@ jobs:
           ACCOUNT: ${{ inputs.account }}
           VERSION: ${{ inputs.version }}
           BUILD_NUMBER: ${{ inputs.build_number }}
+          DART_DEFINES: ${{ inputs.dart_defines }}
           OWNER: ${{ github.repository_owner }}
         run: |
           fail() { echo "::error title=TestFlight failed::$1"; exit 1; }
@@ -74,6 +79,9 @@ jobs:
           [[ "$ACCOUNT" =~ ^[A-Za-z0-9_-]+$ ]] || fail "Bad account name: $ACCOUNT"
           [ -z "$VERSION" ] || [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || fail "Bad version: $VERSION"
           [ -z "$BUILD_NUMBER" ] || [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || fail "Bad build number: $BUILD_NUMBER"
+          while IFS= read -r line; do
+            [ -z "$line" ] || [[ "$line" =~ ^[A-Za-z_][A-Za-z0-9_.]*= ]] || fail "Bad dart-define (use KEY=VALUE): ${line%%=*}"
+          done < <(printf '%s\n' "$DART_DEFINES" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
           case "$PLATFORM" in
             ios) TOOL=testflight ;;
             android) TOOL=playstore
@@ -126,11 +134,18 @@ jobs:
           ACCOUNT: ${{ inputs.account }}
           VERSION: ${{ inputs.version }}
           BUILD_NUMBER: ${{ inputs.build_number }}
+          DART_DEFINES: ${{ inputs.dart_defines }}
         run: |
           export PATH="$HOME/.local/bin:$PATH"
           args=()
           [ -n "$VERSION" ] && args+=(--version "$VERSION")
           [ -n "$BUILD_NUMBER" ] && args+=(--build "$BUILD_NUMBER")
+          # Only the keys go to the log; the values are in the build's dart_defines in the hub.
+          while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            args+=(--dart-define "$line")
+            echo "dart-define ${line%%=*}"
+          done < <(printf '%s\n' "$DART_DEFINES" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
           if [ "$PLATFORM" = apk ]; then
             playstore --apk "${args[@]}"
           elif [ "$PLATFORM" = android ]; then

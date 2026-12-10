@@ -476,6 +476,22 @@ run_step() {
 }
 
 # In GitHub Actions: annotations that the run's API shows (read by Team Lead Hub).
+# macOS notification; the body starts with the GitHub repo name, e.g. "Joya · Build finished".
+notify() { # notify <app> <message> [sound]
+  local dir="${REPO:-$PWD}" name
+  name=$(git -C "$dir" remote get-url origin 2>/dev/null | sed -E 's#.*[/:]##; s#\.git$##')
+  [ -n "$name" ] || name=$(basename "$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null || echo "$dir")")
+  osascript - "$1" "$name · $2" "${3:-}" >/dev/null 2>&1 <<'OSA'
+on run argv
+  if item 3 of argv is "" then
+    display notification (item 2 of argv) with title (item 1 of argv)
+  else
+    display notification (item 2 of argv) with title (item 1 of argv) sound name (item 3 of argv)
+  end if
+end run
+OSA
+}
+
 gh_annotate() { [ -n "${GITHUB_ACTIONS:-}" ] && printf '::%s title=%s::%s\n' "$1" "$2" "$3"; return 0; }
 
 fail() {
@@ -494,7 +510,7 @@ fail() {
   fi
   gh_annotate error "TestFlight failed" "$FAIL_MSG"
   printf '\nFull log: %s\n' "$LAST_LOG"
-  osascript -e 'display notification "Build failed" with title "TestFlight" sound name "Basso"' 2>/dev/null
+  notify "TestFlight" "Build failed" "Basso"
   exit 1
 }
 
@@ -598,5 +614,5 @@ fi
 if [ -z "$FORCED_VERSION" ] && [ "$BUILD_NAME" != "$PUBSPEC_VERSION" ]; then
   echo "  Tip: set 'version: $BUILD_NAME+…' in pubspec.yaml to match."
 fi
-osascript -e 'display notification "Build finished" with title "TestFlight" sound name "Glass"' 2>/dev/null
+notify "TestFlight" "Build finished" "Glass"
 exit 0
