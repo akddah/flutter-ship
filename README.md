@@ -238,7 +238,13 @@ so every repo's workflow can build on it:
 # gh must be signed in as an org admin with the admin:org scope:
 #   gh auth refresh -h github.com -s admin:org
 testflight-runner-setup --org <your-org>        # register + install the service
+# or only for one (private) builds repo, so org members cannot start builds:
+testflight-runner-setup --repo <owner>/<name>
 ```
+
+With `--repo`, give the same `--repo <owner>/<name>` to `testflight-runner` (before
+`on`/`off`/`status`), or set `TESTFLIGHT_RUNNER_ORG=<owner>/<name>` in `~/.zprofile`
+to make it the default.
 
 It is installed **not** to start at login (so builds never run unattended).
 Turn it on and off by hand:
@@ -247,8 +253,11 @@ Turn it on and off by hand:
 testflight-runner on        # start taking builds
 testflight-runner status    # on/off, and whether a build is running
 testflight-runner off       # stop (waits for a running build; --force to kill it)
-testflight-runner-setup --remove   # unregister and uninstall
+testflight-runner-setup --remove   # unregister and uninstall (add --org/--repo)
 ```
+
+`playstore` posts APK links to Slack when `apk.env` has the Slack settings;
+`PLAYSTORE_NO_SLACK=1` skips it for one run (a workflow can set it per org).
 
 > The default org is `3almya-flutter-team`; override it with `--org` or by
 > exporting `TESTFLIGHT_RUNNER_ORG`.

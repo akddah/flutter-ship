@@ -33,7 +33,7 @@
 # share link is printed (and shown in Team Lead Hub). One file per project: a new
 # build replaces it, so its link stays the same. With SLACK_BOT_TOKEN and
 # SLACK_CHANNEL in the same file, the APK link is posted to Slack too (the bot
-# needs chat:write and to be in the channel).
+# needs chat:write and to be in the channel). PLAYSTORE_NO_SLACK=1 skips it.
 #
 # Drive uploads (--drive) use rclone with the same key (google.env). The service account's email needs edit access to the folder, and Google Drive API
 # enabled in its Google Cloud project. A service account has no storage of its own:
@@ -496,6 +496,7 @@ upload_drive() {
 }
 # Slack: "<project> <version> (<build>)" with the folder and APK links. Never fails the build.
 post_to_slack() {
+  [ "${PLAYSTORE_NO_SLACK:-}" = 1 ] && return 0
   [ -n "${SLACK_BOT_TOKEN:-}" ] && [ -n "${SLACK_CHANNEL:-}" ] || return 0
   local text resp
   text=$(printf '📦 *%s* %s (%s) APK%s\n⬇️ %s' \
