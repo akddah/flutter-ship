@@ -16,6 +16,8 @@
 #   playstore --drive <folder-id>          a release APK uploaded to that Google Drive folder
 #                                          as <project>.apk (replaces the last one), with the
 #                                          service account (share the folder with its email first)
+#   On Google Drive (--drive, or a drive remote) the file is <project>-<branch>.apk instead
+#   (the branch of the folder you run from; PLAYSTORE_BRANCH overrides it).
 #   playstore --accounts                   list extra accounts (rarely needed)
 #   playstore --link                       make a playstore-<account> command per extra account
 #
@@ -34,6 +36,9 @@
 # build replaces it, so its link stays the same. With SLACK_BOT_TOKEN and
 # SLACK_CHANNEL in the same file, the APK link is posted to Slack too (the bot
 # needs chat:write and to be in the channel). PLAYSTORE_NO_SLACK=1 skips it.
+# PLAYSTORE_APK_REMOTE=<rclone remote:path> sends one run's APK elsewhere (for example a
+# Google Drive remote signed in as a person, whose My Drive the service account cannot use).
+# On a Google Drive remote the printed link is the file's Drive page: its sharing is not changed.
 #
 # Drive uploads (--drive) use rclone with the same key (google.env). The service account's email needs edit access to the folder, and Google Drive API
 # enabled in its Google Cloud project. A service account has no storage of its own:
@@ -211,6 +216,7 @@ if [ -n "$DRIVE_FOLDER" ] && [ "$UPLOAD" = 1 ]; then
   APK_REMOTE=":drive,scope=drive,service_account_file=$KEY_JSON,root_folder_id=$DRIVE_FOLDER:"
 elif [ "$APK" = 1 ] && [ "$UPLOAD" = 1 ]; then
   [ -f "$HOME/.config/playstore/apk.env" ] && . "$HOME/.config/playstore/apk.env"
+  [ -n "${PLAYSTORE_APK_REMOTE:-}" ] && APK_REMOTE=$PLAYSTORE_APK_REMOTE
   [ -n "$APK_REMOTE" ] || die "APK_REMOTE is not set in ~/.config/playstore/apk.env"
   command -v rclone >/dev/null || die "rclone is not installed (brew install rclone)"
 elif [ "$UPLOAD" = 1 ]; then
@@ -473,11 +479,26 @@ build_apk() {
 }
 APK_NAME=""
 APK_URL=""
+# True for --drive and for an rclone remote of type drive (OneDrive and the rest: false).
+apk_to_google_drive() {
+  [ -n "$DRIVE_FOLDER" ] && return 0
+  [ -n "$APK_REMOTE" ] || return 1
+  [ "$(rclone config dump 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], {}).get("type", ""))' "${APK_REMOTE%%:*}" 2>/dev/null)" = drive ]
+}
 upload_apk() {
   [ -n "$DRIVE_FOLDER" ] && { upload_drive; return; }
-  local dest="$APK_REMOTE/$APK_NAME"
-  rclone copyto "$SRC/build/app/outputs/flutter-apk/app-release.apk" "$dest" &&
-    APK_URL=$(rclone link "$dest" 2>/dev/null | tail -1) && echo "$APK_URL" >"$STATE/last-apk-url"
+  local dest="${APK_REMOTE%/}/$APK_NAME" type id
+  [[ "$APK_REMOTE" == *: ]] && dest="$APK_REMOTE$APK_NAME"
+  rclone copyto "$SRC/build/app/outputs/flutter-apk/app-release.apk" "$dest" || return 1
+  type=$(rclone config dump 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get(sys.argv[1], {}).get("type", ""))' "${APK_REMOTE%%:*}" 2>/dev/null || true)
+  if [ "$type" = drive ]; then
+    # The file's own Drive page: "rclone link" would make it public to anyone with the link.
+    id=$(rclone lsjson --stat "$dest" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin).get("ID", ""))' 2>/dev/null || true)
+    APK_URL=${id:+https://drive.google.com/file/d/$id/view}
+  else
+    APK_URL=$(rclone link "$dest" 2>/dev/null | tail -1)
+  fi
+  echo "${APK_URL:-}" >"$STATE/last-apk-url"
 }
 # Google Drive: replaces <project>.apk in the folder; the link is the file's own Drive page
 # (its sharing is not changed: who can open it is decided by the folder).
@@ -546,6 +567,12 @@ if [ "$APK" = 1 ]; then
   PROJECT_NAME=$(basename "$REPO")
   # One file per project, replaced by each build (the version is in Slack and the hub).
   APK_NAME="$PROJECT_NAME.apk"
+  # On Google Drive the branch goes in the name too: <project>-<branch>.apk, one file per branch.
+  if [ "$UPLOAD" = 1 ] && apk_to_google_drive; then
+    APK_BRANCH=${PLAYSTORE_BRANCH:-$(git -C "$REPO" branch --show-current 2>/dev/null)}
+    APK_BRANCH=$(printf '%s' "$APK_BRANCH" | tr -c 'A-Za-z0-9._-' '-')
+    [ -n "$APK_BRANCH" ] && APK_NAME="$PROJECT_NAME-$APK_BRANCH.apk"
+  fi
   step 5 "Build APK" build_apk
   if [ "$UPLOAD" = 1 ]; then
     step 6 "Upload APK" upload_apk
