@@ -424,7 +424,22 @@ android_toolchain() {
   fi
   legacy_dsl
   local_gradle
+  no_release_lint
   return 0
+}
+
+# Release builds run Android lint on every plugin ("lintVitalAnalyzeRelease"), and lint
+# itself sometimes crashes on them (NoSuchMethodError in its Java parser). It only checks,
+# the APK/AAB is the same without it: turn it off in the build copy (the repo keeps it).
+no_release_lint() {
+  local g="$SRC/android/app/$(basename "$GRADLE")"
+  grep -q 'checkReleaseBuilds' "$g" && return 0
+  if [[ "$g" == *.kts ]]; then
+    printf '\n// Added by playstore (build copy only)\nandroid {\n    lint {\n        checkReleaseBuilds = false\n    }\n}\n' >>"$g"
+  else
+    printf '\n// Added by playstore (build copy only)\nandroid {\n    lint {\n        checkReleaseBuilds false\n    }\n}\n' >>"$g"
+  fi
+  echo "Release lint (lintVital) off (build copy only)"
 }
 
 # AGP 9 marks the old android {} / kotlinOptions DSL of older Kotlin build scripts as
