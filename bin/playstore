@@ -19,6 +19,7 @@
 #   On Google Drive (--drive, or a drive remote) the file is <project>-<branch>.apk instead
 #   (the branch of the folder you run from; PLAYSTORE_BRANCH overrides it).
 #   PLAYSTORE_APK_NAME="<name>" names it <name>.apk instead (Google Drive only).
+#   PLAYSTORE_APK_FOLDER="<folder>" puts it in that folder inside the Drive folder (Google Drive only).
 #   playstore --accounts                   list extra accounts (rarely needed)
 #   playstore --link                       make a playstore-<account> command per extra account
 #
@@ -592,6 +593,11 @@ if [ "$APK" = 1 ]; then
     # A name chosen for this build wins: PLAYSTORE_APK_NAME="Octopii admin" → Octopii admin.apk.
     APK_CUSTOM=$(printf '%s' "${PLAYSTORE_APK_NAME:-}" | tr -d '[:cntrl:]' | tr '/\\' '--' | sed -E 's/^[[:space:].]+//; s/[[:space:]]+$//; s/\.apk$//')
     [ -n "$APK_CUSTOM" ] && APK_NAME="$APK_CUSTOM.apk"
+    # PLAYSTORE_APK_FOLDER="<folder>" puts it in that folder inside the Drive folder (made if missing).
+    APK_SUBDIR=$(printf '%s' "${PLAYSTORE_APK_FOLDER:-}" | tr -d '[:cntrl:]' | tr '/\\' '--' | sed -E 's/^[[:space:].]+//; s/[[:space:]]+$//')
+    if [ -n "$APK_SUBDIR" ]; then
+      if [[ "$APK_REMOTE" == *: ]]; then APK_REMOTE="$APK_REMOTE$APK_SUBDIR/"; else APK_REMOTE="${APK_REMOTE%/}/$APK_SUBDIR/"; fi
+    fi
   fi
   step 5 "Build APK" build_apk
   if [ "$UPLOAD" = 1 ]; then
