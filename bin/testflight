@@ -519,7 +519,12 @@ BUILD_NAME=${FORCED_VERSION:-$PUBSPEC_VERSION}
 run_step 1 || fail
 run_or_skip 2 pub_up_to_date
 run_step 3 || fail
-run_or_skip 4 pods_up_to_date
+# An app on Swift Package Manager only has no Podfile: nothing for CocoaPods to do.
+if [ -f "$SRC/ios/Podfile" ]; then
+  run_or_skip 4 pods_up_to_date
+else
+  printf '↷ %-22s skipped (no Podfile: Swift Package Manager only)\n' "${NAMES[4]}"
+fi
 run_step 5 || fail
 
 if ! run_step 6; then
