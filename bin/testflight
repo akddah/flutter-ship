@@ -7,7 +7,7 @@
 #   testflight-<account>        sign and upload with that account's API key
 #   ... --no-upload             build the .ipa only, no upload
 #   ... --ref origin/stg        a git branch instead of this folder
-#   ... --team ABCDE12345 --bundle com.x.y --country eg   overrides
+#   ... --team ABCDE12345 --bundle com.x.y   overrides
 #   ... --version 1.4.0 --build 140   exactly this version / build number
 #   ... --dart-define=KEY=VALUE   passed to flutter (repeatable; also
 #       --dart-define-from-file=env.json)
@@ -24,14 +24,14 @@
 # .env file or in ~/.appstoreconnect/private_keys/, or replaced by
 # ASC_KEY_P8_BASE64 (the key file's content in base64, as kept for CI).
 #
-# - Team and bundle ID are read from ios/Runner.xcodeproj; store country for
-#   the version check defaults to sa.
+# - Team and bundle ID are read from ios/Runner.xcodeproj.
 # - Builds in a git worktree under ~/Library/Caches/testflight/<project>.
 # - Uses the Flutter on your PATH; FLUTTER_VERSION=3.x.y pins another one
 #   (installed once in ~/flutter-versions/).
 # - Skips "flutter pub get" and "pod install" when nothing changed.
-# - Version: next patch when the pubspec one is live or closed on the store;
-#   build number = pubspec's (after the +, 1 when missing). Marks the build as no non-exempt encryption.
+# - Version and build number: pubspec.yaml's, as written (1.4.0+12 → 1.4.0 (12); build 1
+#   when there is no +), never changed; --version / --build override them. Marks the build
+#   as no non-exempt encryption.
 
 set -uo pipefail
 
@@ -110,9 +110,6 @@ REF="" # empty: this folder's files, whatever branch it is on
 UPLOAD=1
 TEAM_ID=${TEAM_ID:-}
 BUNDLE_ID=${BUNDLE_ID:-}
-# Lookup country for the store version check (the default US store misses
-# apps that aren't sold there).
-STORE_COUNTRY=${STORE_COUNTRY:-sa}
 # Set by --version / --build: used as given, never bumped.
 FORCED_VERSION=""
 FORCED_BUILD=""
@@ -129,7 +126,7 @@ while [ $# -gt 0 ]; do
     --no-upload) UPLOAD=0; shift ;;
     --team) TEAM_ID="$2"; shift 2 ;;
     --bundle) BUNDLE_ID="$2"; shift 2 ;;
-    --country) STORE_COUNTRY="$2"; shift 2 ;;
+    --country) shift 2 ;; # no longer used: the version is pubspec.yaml's
     --version) FORCED_VERSION="$2"; shift 2 ;;
     --build) FORCED_BUILD="$2"; shift 2 ;;
     --dart-define=*|--dart-define-from-file=*)
@@ -188,10 +185,8 @@ EXPORT_DIR="$STATE/ipa"
 LOGS="$STATE/logs/$(date +%Y%m%d-%H%M%S)"
 TIMES="$STATE/step-times"
 STAMPS="$STATE/stamps"
-# Versions Apple refused (already released or closed), learned from uploads.
-CLOSED="$STATE/closed-versions"
 mkdir -p "$LOGS" "$STAMPS"
-touch "$TIMES" "$CLOSED"
+touch "$TIMES"
 
 if [ -n "$FORCED_VERSION" ] && ! [[ "$FORCED_VERSION" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]]; then
   echo "✗ --version must look like 1.4.0"; exit 1
@@ -237,39 +232,6 @@ pods_up_to_date() {
   [ -f "$SRC/ios/Pods/Manifest.lock" ] &&
     cmp -s "$SRC/ios/Podfile.lock" "$SRC/ios/Pods/Manifest.lock" &&
     [ "$(cat "$STAMPS/pods" 2>/dev/null)" = "$(pods_fingerprint)" ]
-}
-
-# 0 when version $1 > $2 (x.y.z)
-ver_gt() {
-  local a1 a2 a3 b1 b2 b3
-  IFS=. read -r a1 a2 a3 <<<"$1"
-  IFS=. read -r b1 b2 b3 <<<"$2"
-  a1=${a1:-0} a2=${a2:-0} a3=${a3:-0} b1=${b1:-0} b2=${b2:-0} b3=${b3:-0}
-  [ "$a1" -ne "$b1" ] && { [ "$a1" -gt "$b1" ]; return; }
-  [ "$a2" -ne "$b2" ] && { [ "$a2" -gt "$b2" ]; return; }
-  [ "$a3" -gt "$b3" ]
-}
-
-bump_patch() {
-  local a b c
-  IFS=. read -r a b c <<<"$1"
-  echo "${a:-0}.${b:-0}.$((${c:-0} + 1))"
-}
-
-# The version on the App Store now (public lookup, no sign-in), or nothing.
-store_version() {
-  curl -fsS --max-time 8 "https://itunes.apple.com/lookup?bundleId=$BUNDLE_ID&country=$STORE_COUNTRY" 2>/dev/null |
-    plutil -extract results.0.version raw -o - - 2>/dev/null
-}
-
-# Lowest version >= $1 that is above the store version and not closed.
-pick_version() {
-  local v=$1 live
-  live=$(store_version)
-  while { [ -n "$live" ] && ! ver_gt "$v" "$live"; } || grep -qx "$v" "$CLOSED"; do
-    v=$(bump_patch "$v")
-  done
-  echo "$v"
 }
 
 # ---------------------------------------------------------------- steps
@@ -551,14 +513,8 @@ if [ -z "$BUILD_NUMBER" ]; then
   BUILD_NUMBER=$(grep '^version:' "$SRC/pubspec.yaml" | sed -n 's/.*+//p' | tr -d '[:space:]')
   BUILD_NUMBER=${BUILD_NUMBER:-1}
 fi
-if [ -n "$FORCED_VERSION" ]; then
-  BUILD_NAME=$FORCED_VERSION
-else
-  BUILD_NAME=$(pick_version "$PUBSPEC_VERSION")
-fi
-if [ -z "$FORCED_VERSION" ] && [ "$BUILD_NAME" != "$PUBSPEC_VERSION" ]; then
-  printf '  ℹ %s is already on the App Store or closed, building %s\n' "$PUBSPEC_VERSION" "$BUILD_NAME"
-fi
+# The version is pubspec.yaml's (or --version), as written: never looked up or raised.
+BUILD_NAME=${FORCED_VERSION:-$PUBSPEC_VERSION}
 
 run_step 1 || fail
 run_or_skip 2 pub_up_to_date
@@ -567,28 +523,15 @@ run_or_skip 4 pods_up_to_date
 run_step 5 || fail
 
 if ! run_step 6; then
-  # Apple refused the version (released, or its train closed): remember it
-  # and build once more with the next one.
-  if [ "$UPLOAD" = 1 ] && [ -n "$FORCED_VERSION$FORCED_BUILD" ] &&
-    grep -qE "is closed for new build submissions|must contain a higher version|bundle version must be higher|has already been used" "$LAST_LOG"; then
-    # A version or build number was asked for: say why Apple refused it, don't pick another.
-    FAIL_MSG="Apple refused $BUILD_NAME ($BUILD_NUMBER): the version is closed or the build number is already used. Use a higher one."
-    fail
-  elif [ "$UPLOAD" = 1 ] &&
+  # Apple refused the version or build number: say why. Nothing is raised by itself.
+  if [ "$UPLOAD" = 1 ] &&
     grep -qE "is closed for new build submissions|must contain a higher version" "$LAST_LOG"; then
-    echo "$BUILD_NAME" >>"$CLOSED"
-    BUILD_NAME=$(pick_version "$(bump_patch "$BUILD_NAME")")
-    printf '  ℹ Apple closed this version, building again as %s (%s)\n' "$BUILD_NAME" "$BUILD_NUMBER"
-    run_step 3 || fail
-    run_step 5 || fail
-    run_step 6 || fail
+    FAIL_MSG="Apple refused version $BUILD_NAME: it is already released or closed. Raise the version in pubspec.yaml (or send a higher one)."
   elif [ "$UPLOAD" = 1 ] &&
     grep -qE "bundle version must be higher|has already been used" "$LAST_LOG"; then
-    FAIL_MSG="Build number $BUILD_NUMBER of $BUILD_NAME is already on App Store Connect. Raise the number after the + in pubspec.yaml."
-    fail
-  else
-    fail
+    FAIL_MSG="Build number $BUILD_NUMBER of $BUILD_NAME is already on App Store Connect. Raise the number after the + in pubspec.yaml (or send a higher one)."
   fi
+  fail
 fi
 
 # Remember how long each step took (averaged with the last run).

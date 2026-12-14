@@ -90,13 +90,14 @@ testflight-myapp --no-upload           # build the .ipa only
 testflight-myapp --ref origin/stg      # build a git branch instead of the working tree
 testflight-myapp --version 1.4.0 --build 140      # force exact version / build number
 testflight-myapp --dart-define=API=https://...    # passed to flutter (repeatable)
-testflight-myapp --team ABCDE12345 --bundle com.x.y --country eg   # overrides
+testflight-myapp --team ABCDE12345 --bundle com.x.y   # overrides
 ```
 
-**Version handling:** by default the version is the next free patch above
-what is live/closed on the App Store; the build number is the one after the `+`
-in `pubspec.yaml`. If Apple rejects a version (already released or train
-closed), it bumps and retries automatically. After upload, Apple processes the
+**Version handling:** the version and build number are the ones in
+`pubspec.yaml` (`1.4.0+12` → 1.4.0 (12)), as written: nothing is looked up on
+the App Store or raised by itself (`--version` / `--build` override them). If
+Apple rejects them (version already released or closed, build number used),
+the build fails and says which one to raise. After upload, Apple processes the
 build (~5–15 min) and internal testers get it.
 
 ---
