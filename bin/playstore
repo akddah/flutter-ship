@@ -18,6 +18,7 @@
 #                                          service account (share the folder with its email first)
 #   On Google Drive (--drive, or a drive remote) the file is <project>-<branch>.apk instead
 #   (the branch of the folder you run from; PLAYSTORE_BRANCH overrides it).
+#   PLAYSTORE_APK_NAME="<name>" names it <name>.apk instead (Google Drive only).
 #   playstore --accounts                   list extra accounts (rarely needed)
 #   playstore --link                       make a playstore-<account> command per extra account
 #
@@ -588,6 +589,9 @@ if [ "$APK" = 1 ]; then
     APK_BRANCH=${PLAYSTORE_BRANCH:-$(git -C "$REPO" branch --show-current 2>/dev/null)}
     APK_BRANCH=$(printf '%s' "$APK_BRANCH" | tr -c 'A-Za-z0-9._-' '-')
     [ -n "$APK_BRANCH" ] && APK_NAME="$PROJECT_NAME-$APK_BRANCH.apk"
+    # A name chosen for this build wins: PLAYSTORE_APK_NAME="Octopii admin" → Octopii admin.apk.
+    APK_CUSTOM=$(printf '%s' "${PLAYSTORE_APK_NAME:-}" | tr -d '[:cntrl:]' | tr '/\\' '--' | sed -E 's/^[[:space:].]+//; s/[[:space:]]+$//; s/\.apk$//')
+    [ -n "$APK_CUSTOM" ] && APK_NAME="$APK_CUSTOM.apk"
   fi
   step 5 "Build APK" build_apk
   if [ "$UPLOAD" = 1 ]; then
