@@ -208,6 +208,21 @@ Builds also post a macOS notification whose text starts with the repo's name.
 
 ---
 
+## Monorepos
+
+When several apps share one repo (for example `apps/delivery`, `apps/supervisor` and
+`packages/core`), run `testflight` or `playstore` from inside the app's folder:
+
+```bash
+cd apps/delivery && testflight-<account>
+cd apps/supervisor && playstore --apk
+```
+
+Both commands look for the nearest folder above you that has a `pubspec.yaml` and an
+`ios/` or `android/app` folder. They copy the whole repo, so path dependencies such as
+`../../packages/core` still work. A monorepo APK is named `<repo>-<app folder>.apk`, for
+example `wsool-delivery.apk`.
+
 ## Run it from GitHub Actions (self-hosted runner)
 
 You don't have to run these commands on your own laptop. Turn one Mac into a

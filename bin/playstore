@@ -62,6 +62,9 @@
 #   versionCode / versionName hardcoded in build.gradle is replaced by
 #   Flutter's in the build copy only.
 # - Builds in a git worktree under ~/Library/Caches/playstore/<project>.
+# - Monorepos: run it inside the app's folder (e.g. apps/delivery). The whole repo is
+#   copied, so path dependencies like ../../packages/core keep working; the APK is
+#   named <repo>-<app folder>.apk.
 # - The first upload of a new app must be done once by hand in Play Console.
 
 set -uo pipefail
@@ -226,7 +229,16 @@ elif [ "$UPLOAD" = 1 ]; then
 fi
 
 # ---------------------------------------------------------------- project
-REPO=$(git rev-parse --show-toplevel 2>/dev/null) || die "Not inside a git repository"
+GIT_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || die "Not inside a git repository"
+# The Flutter app may sit in a subfolder of the repo (a monorepo): walk up from here to
+# the nearest folder with a pubspec.yaml and an android/app. REPO is that app folder.
+REPO=$(pwd -P)
+while [ ! -f "$REPO/pubspec.yaml" ] || [ ! -d "$REPO/android/app" ]; do
+  if [ "$REPO" = "$GIT_ROOT" ] || [ "$REPO" = / ]; then REPO=$GIT_ROOT; break; fi
+  REPO=$(dirname "$REPO")
+done
+# App folder relative to the repo root; empty when the app is the root.
+SUB=${REPO#"$GIT_ROOT"}; SUB=${SUB#/}
 [ -f "$REPO/pubspec.yaml" ] && [ -d "$REPO/android/app" ] || die "$REPO is not a Flutter project with an Android app"
 GRADLE=$(ls "$REPO/android/app/build.gradle.kts" "$REPO/android/app/build.gradle" 2>/dev/null | head -1)
 [ -n "$GRADLE" ] || die "No android/app/build.gradle(.kts)"
@@ -246,11 +258,13 @@ fi
 FLUTTER=$(command -v flutter) || die "flutter is not on your PATH"
 PROJECT=$(basename "$REPO" | tr -c 'A-Za-z0-9._-\n' '-')-$(printf '%s' "$REPO" | shasum | cut -c1-6)
 STATE="$HOME/Library/Caches/playstore/$PROJECT"
-SRC="$STATE/src"
+# WT is the build copy of the whole repo; SRC is the Flutter app inside it.
+WT="$STATE/src"
+SRC="$WT${SUB:+/$SUB}"
 LOGS="$STATE/logs/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$LOGS"
 
-echo "Google Play build of $(basename "$REPO") ($PACKAGE)"
+echo "Google Play build of $(basename "$GIT_ROOT")${SUB:+/$SUB} ($PACKAGE)"
 echo "  track $TRACK$([ "$STATUS" = draft ] && echo ' (draft)') · account ${ACCOUNT:-none} · logs: $LOGS"
 echo
 
@@ -274,27 +288,27 @@ step() { # step <n> <name> <command…>
 
 # ---------------------------------------------------------------- steps
 get_source() {
-  git -C "$REPO" worktree prune
-  if [ -e "$SRC/.git" ] && git -C "$SRC" rev-parse --git-dir >/dev/null 2>&1; then
-    git -C "$SRC" checkout --force --detach "$(git -C "$REPO" rev-parse HEAD)"
-    git -C "$SRC" reset --hard
-    git -C "$SRC" clean -fd
+  git -C "$GIT_ROOT" worktree prune
+  if [ -e "$WT/.git" ] && git -C "$WT" rev-parse --git-dir >/dev/null 2>&1; then
+    git -C "$WT" checkout --force --detach "$(git -C "$GIT_ROOT" rev-parse HEAD)"
+    git -C "$WT" reset --hard
+    git -C "$WT" clean -fd
   else
-    rm -rf "$SRC"
-    git -C "$REPO" worktree add --force --detach "$SRC" "$(git -C "$REPO" rev-parse HEAD)"
+    rm -rf "$WT"
+    git -C "$GIT_ROOT" worktree add --force --detach "$WT" "$(git -C "$GIT_ROOT" rev-parse HEAD)"
   fi
-  # This folder's uncommitted work goes on top, as with testflight.
+  # The repo's uncommitted work goes on top (shared packages of a monorepo included).
   local f
   while IFS= read -r -d '' f; do
-    if [ -e "$REPO/$f" ] || [ -L "$REPO/$f" ]; then
-      mkdir -p "$(dirname "$SRC/$f")"; rm -rf "${SRC:?}/$f"; cp -a "$REPO/$f" "$SRC/$f"
+    if [ -e "$GIT_ROOT/$f" ] || [ -L "$GIT_ROOT/$f" ]; then
+      mkdir -p "$(dirname "$WT/$f")"; rm -rf "${WT:?}/$f"; cp -a "$GIT_ROOT/$f" "$WT/$f"
     else
-      rm -f "${SRC:?}/$f"
+      rm -f "${WT:?}/$f"
     fi
-  done < <(git -C "$REPO" ls-files -z --modified --others --exclude-standard)
+  done < <(git -C "$GIT_ROOT" ls-files -z --modified --others --exclude-standard)
   # key.properties and the keystore are often ignored by git: copy them in.
   [ -f "$REPO/android/key.properties" ] && cp "$REPO/android/key.properties" "$SRC/android/key.properties"
-  git -C "$SRC" log -1 --oneline
+  git -C "$WT" log -1 --oneline
 }
 
 # key.properties often holds an absolute path from someone's machine: point it
@@ -565,6 +579,8 @@ echo "  version $BUILD_NAME ($BUILD_NUMBER)"
 step 4 "flutter pub get" pub_get
 if [ "$APK" = 1 ]; then
   PROJECT_NAME=$(basename "$REPO")
+  # A monorepo app is named after the repo and its folder: wsool-delivery.
+  [ -n "$SUB" ] && PROJECT_NAME="$(basename "$GIT_ROOT")-$(basename "$REPO")"
   # One file per project, replaced by each build (the version is in Slack and the hub).
   APK_NAME="$PROJECT_NAME.apk"
   # On Google Drive the branch goes in the name too: <project>-<branch>.apk, one file per branch.
